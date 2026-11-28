@@ -58,6 +58,7 @@ biome.json
 scripts/*
 !scripts/recover.cjs
 !scripts/backfill-buffer.cjs
+!scripts/pre-schema-sync.cjs
 
 # Drizzle generated migrations (schema-push used instead)
 drizzle

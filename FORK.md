@@ -73,8 +73,10 @@ The version gate and the cache scopes are upstream's.
 ## Upgrading from 2.8.x
 
 `drizzle-kit push --force` still prompts when a table both drops and adds columns. Without a TTY
-it fails, and the server then starts on the old schema. On this deployment
-`app_settings.encrypted_ptpimg_api_key` had to be dropped by hand before the first start of 2.16.
+it fails, and the server then starts on the old schema. Jumping from 2.8.9 hits this on
+`app_settings.encrypted_ptpimg_api_key`. `scripts/pre-schema-sync.cjs` runs before the push and drops
+retired columns (`DROP COLUMN IF EXISTS`, so it is a no-op once done). Add to its list if a later
+upstream release drops a column in a table that also gains one.
 
 ## Dropped on purpose
 

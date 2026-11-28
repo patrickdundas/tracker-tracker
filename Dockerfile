@@ -123,6 +123,9 @@ COPY --chown=nextjs:nodejs scripts/backfill-buffer.cjs /app/scripts/backfill-buf
 RUN printf '#!/bin/sh\nexec node /app/scripts/backfill-buffer.cjs "$@"\n' > /usr/local/bin/tt-backfill-buffer \
     && chmod 0755 /usr/local/bin/tt-backfill-buffer
 
+# Fork: drops columns upstream retired before drizzle-kit push runs (see FORK.md).
+COPY --chown=nextjs:nodejs scripts/pre-schema-sync.cjs /app/scripts/pre-schema-sync.cjs
+
 USER nextjs
 EXPOSE 3000
 

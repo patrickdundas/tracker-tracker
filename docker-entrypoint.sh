@@ -97,6 +97,8 @@ echo "tracker-tracker | Database ready. Syncing schema..."
 # and destructive changes proceed without confirmation, which is acceptable because
 # the schema in the image is the source of truth for that release.
 #
+# Fork: drop retired columns first, or push prompts and fails (scripts/pre-schema-sync.cjs).
+node /app/scripts/pre-schema-sync.cjs
 cd /schema-sync
 ./node_modules/.bin/drizzle-kit push --force --config=drizzle.config.ts
 cd /app

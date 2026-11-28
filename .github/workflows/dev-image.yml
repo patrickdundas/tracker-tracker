@@ -111,7 +111,3 @@ jobs:
           echo "Creating ${GHCR_IMAGE}:development from:${refs}"
           # shellcheck disable=SC2086
           docker buildx imagetools create -t "${GHCR_IMAGE}:development" ${refs}
-            echo "Creating ${image}:development from:${refs}"
-            # shellcheck disable=SC2086
-            docker buildx imagetools create -t "${image}:development" ${refs}
-          done

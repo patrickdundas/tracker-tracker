@@ -28,7 +28,6 @@ import {
   HNR_HISTORY_POLLS,
   POLL_BATCH_TOLERANCE_MS,
   POLL_CYCLE_DEADLINE_MS,
-  POLL_FAILURE_THRESHOLD,
   POLL_INTERVAL_DEFAULT,
   POLL_TICK_MINUTES,
 } from "@/lib/limits"
@@ -38,6 +37,7 @@ import { dispatchNotifications } from "@/lib/notifications/dispatch"
 import {
   isCredentialPollFailure,
   isWithinRetryBackoff,
+  pauseThresholdFor,
   pollRetryDelayMs,
 } from "@/lib/poll-failure-policy"
 import { maskUsername } from "@/lib/privacy"
@@ -475,7 +475,7 @@ export async function pollTracker(
 
     try {
       const now = new Date()
-      // Only a failure a human must fix may pause. Others self-assign the column so a real pause survives.
+      // Credential failures pause quickly; anything else only after about a day of failures.
       const credentialFailure = isCredentialPollFailure(message)
       const [updated] = await db
         .update(trackers)
@@ -484,9 +484,7 @@ export async function pollTracker(
           lastErrorAt: now,
           consecutiveFailures: sql`${trackers.consecutiveFailures} + 1`,
           // A pause keeps the time it began through every failed retry.
-          pausedAt: credentialFailure
-            ? sql`COALESCE(${trackers.pausedAt}, CASE WHEN ${trackers.consecutiveFailures} + 1 >= ${POLL_FAILURE_THRESHOLD} THEN ${now.toISOString()}::timestamp END)`
-            : trackers.pausedAt,
+          pausedAt: sql`COALESCE(${trackers.pausedAt}, CASE WHEN ${trackers.consecutiveFailures} + 1 >= ${pauseThresholdFor(message)} THEN ${now.toISOString()}::timestamp END)`,
           updatedAt: now,
         })
         .where(eq(trackers.id, trackerId))
@@ -501,7 +499,7 @@ export async function pollTracker(
             trackerId,
             trackerName: tracker?.name,
             consecutiveFailures: updated.consecutiveFailures,
-            threshold: POLL_FAILURE_THRESHOLD,
+            threshold: pauseThresholdFor(message),
             lastError: message,
           },
           `Tracker ${trackerId} auto-paused after ${updated.consecutiveFailures} consecutive failures`
@@ -524,7 +522,7 @@ export async function pollTracker(
           {
             trackerId,
             consecutiveFailures: updated.consecutiveFailures,
-            threshold: POLL_FAILURE_THRESHOLD,
+            threshold: pauseThresholdFor(message),
             credentialFailure,
             retryInMinutes,
           },

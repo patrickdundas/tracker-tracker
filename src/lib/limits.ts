@@ -62,6 +62,8 @@ export const POLL_INTERVAL_DEFAULT = 60
 export const POLL_MANUAL_COOLDOWN_MS = 10_000
 /** Failed polls in a row that pause a tracker. */
 export const POLL_FAILURE_THRESHOLD = 4
+/** Failures in a row (about a day of hourly retries) after which a non-credential failure pauses too. */
+export const NON_CREDENTIAL_PAUSE_THRESHOLD = 24
 /** Backoff for a tracker failing for a reason other than its credentials: 5m doubling to 60m. */
 export const POLL_RETRY_BASE_MS = 5 * 60 * 1000
 export const POLL_RETRY_MAX_MS = 60 * 60 * 1000

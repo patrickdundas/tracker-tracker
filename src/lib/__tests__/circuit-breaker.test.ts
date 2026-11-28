@@ -107,7 +107,7 @@ import { POST as ResumePost } from "@/app/api/trackers/[id]/resume/route"
 import { authenticate, parseTrackerId } from "@/lib/api-helpers"
 import { decrypt } from "@/lib/crypto"
 import { db } from "@/lib/db"
-import { POLL_FAILURE_THRESHOLD } from "@/lib/limits"
+import { NON_CREDENTIAL_PAUSE_THRESHOLD, POLL_FAILURE_THRESHOLD } from "@/lib/limits"
 import { getAdapter } from "@/lib/tracker-platforms"
 import { pollAllTrackers, pollTracker } from "@/lib/tracker-scheduler"
 import {
@@ -371,10 +371,25 @@ describe("pollTracker: failure path — consecutiveFailures increment", () => {
     const arg = (failureSetCall as unknown[])[0] as Record<string, unknown>
     // consecutiveFailures must be an actual Drizzle SQL expression, not a literal number
     expect(arg.consecutiveFailures).toBeInstanceOf(SQL)
-    // "Connection refused" is transient: pausedAt is a self-assign of the column,
-    // never a literal that could clobber a genuine pause.
-    const { trackers } = await import("@/lib/db/schema")
-    expect(arg.pausedAt).toBe(trackers.pausedAt)
+    // COALESCE keeps a genuine pause; a transient failure only reaches it at the 24 failure ceiling.
+    const { sql: text, params } = new PgDialect().sqlToQuery(arg.pausedAt as SQL)
+    expect(text).toMatch(/^COALESCE\("trackers"\."paused_at", CASE WHEN /)
+    expect(params).toContain(NON_CREDENTIAL_PAUSE_THRESHOLD)
+  })
+
+  it("pauses a non-credential failure only at the ceiling threshold", async () => {
+    ;(db.select as ReturnType<typeof vi.fn>).mockReturnValue(
+      mockSelectOnce([makeTrackerRow({ consecutiveFailures: 23 })])
+    )
+    mockFailureAdapter("Tracker returned an unexpected response")
+    const updateChain = mockUpdateChain([{ consecutiveFailures: 24, pausedAt: new Date() }])
+    await pollTracker(1, MOCK_KEY, false, undefined)
+    const arg = updateChain.set.mock.calls
+      .map((call: unknown[]) => call[0] as Record<string, unknown>)
+      .find((set) => set.lastError !== undefined)
+    const { params } = new PgDialect().sqlToQuery(arg?.pausedAt as SQL)
+    expect(params).toContain(NON_CREDENTIAL_PAUSE_THRESHOLD)
+    expect(params).not.toContain(POLL_FAILURE_THRESHOLD)
   })
 
   it("uses the CASE expression to pause only on a credential failure", async () => {
@@ -852,6 +867,37 @@ describe("pollAllTrackers: retries a tracker paused while unreachable", () => {
     expect(update.set).toHaveBeenCalledWith(
       expect.objectContaining({ pausedAt: null, consecutiveFailures: 0, lastError: null })
     )
+  })
+
+  it("retries a ceiling pause left by an unreachable host, once the 6h cap passes", async () => {
+    mockPollCycle(
+      pausedRow({
+        consecutiveFailures: NON_CREDENTIAL_PAUSE_THRESHOLD,
+        lastErrorAt: ago(7 * HOUR),
+      })
+    )
+    const adapter = mockSuccessAdapter()
+    mockUpdateChain()
+
+    await pollAllTrackers(MOCK_KEY)
+
+    expect(adapter.fetchStats).toHaveBeenCalledTimes(1)
+  })
+
+  it("leaves a ceiling pause left by any other error paused", async () => {
+    mockPollCycle(
+      pausedRow({
+        consecutiveFailures: NON_CREDENTIAL_PAUSE_THRESHOLD,
+        lastError: "Tracker returned an unexpected response",
+        lastErrorAt: ago(48 * HOUR),
+      })
+    )
+    const adapter = mockSuccessAdapter()
+    mockUpdateChain()
+
+    await pollAllTrackers(MOCK_KEY)
+
+    expect(adapter.fetchStats).not.toHaveBeenCalled()
   })
 
   it("retries a pause left by a gateway failure", async () => {

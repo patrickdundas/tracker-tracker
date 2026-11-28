@@ -8,7 +8,13 @@
 // can never leave a tracker paused until someone clicks Resume.
 
 import { TRACKER_CREDENTIALS_UNREADABLE_ERROR } from "@/lib/error-utils"
-import { POLL_RETRY_BASE_MS, POLL_RETRY_MAX_MS } from "@/lib/limits"
+import {
+  NON_CREDENTIAL_PAUSE_THRESHOLD,
+  POLL_BATCH_TOLERANCE_MS,
+  POLL_FAILURE_THRESHOLD,
+  POLL_RETRY_BASE_MS,
+  POLL_RETRY_MAX_MS,
+} from "@/lib/limits"
 
 // Matched against sanitizeNetworkError output, so these are its fixed phrases.
 const CREDENTIAL_FAILURES: readonly RegExp[] = [
@@ -20,11 +26,18 @@ const CREDENTIAL_FAILURES: readonly RegExp[] = [
   /^Tracker refused the password as breached/,
   /^Two-factor login is on/,
   /^Stored cookie /,
+  // A revoked key often 302s to the login page. Resending it risks a ban.
+  /^Tracker redirected the request$/,
 ]
 
 export function isCredentialPollFailure(message: string | null | undefined): boolean {
   if (!message) return false
   return message === TRACKER_CREDENTIALS_UNREADABLE_ERROR || CREDENTIAL_FAILURES.some((r) => r.test(message))
+}
+
+/** Failures in a row that pause a tracker. Only credential failures use the short threshold. */
+export function pauseThresholdFor(message: string | null | undefined): number {
+  return isCredentialPollFailure(message) ? POLL_FAILURE_THRESHOLD : NON_CREDENTIAL_PAUSE_THRESHOLD
 }
 
 // Retrying at the normal cadence is what provokes a ban, so these skip the ramp.
@@ -52,5 +65,7 @@ export function isWithinRetryBackoff(
   if (tracker.consecutiveFailures <= 0 || !tracker.lastErrorAt) return false
   const lastErrorAt = new Date(tracker.lastErrorAt).getTime()
   if (!Number.isFinite(lastErrorAt)) return false
-  return now - lastErrorAt < pollRetryDelayMs(tracker.consecutiveFailures, tracker.lastError)
+  // Same tolerance as the interval check, or every step lands one tick late.
+  const delay = pollRetryDelayMs(tracker.consecutiveFailures, tracker.lastError)
+  return now - lastErrorAt < delay - POLL_BATCH_TOLERANCE_MS
 }

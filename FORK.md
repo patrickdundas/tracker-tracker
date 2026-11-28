@@ -16,6 +16,10 @@ CVE pins, the Dockerfile `--prod` stage, the release cache scope) was dropped.
 3. **Pause policy.** `src/lib/poll-failure-policy.ts`. Only credential failures set `pausedAt`.
    Every other failure keeps counting but retries with backoff of 5m, 10m, 20m, 40m, then 60m,
    keyed off `lastErrorAt` in `pollAllTrackers`. Rate-limit and ban errors go straight to 60m.
+   A failure that is not a credential failure still pauses at 24 failures in a row (about a day
+   of hourly retries), so an unknown rejection cannot resend a key forever. The unreachable and
+   gateway auto-retry still applies to that pause. A tracker redirect ("Tracker redirected the
+   request", what a revoked key often gets) counts as a credential failure.
    Upstream pauses after 4 failures of any kind, and a short outage left all trackers paused
    until someone clicked Resume. Upstream's own retry for already-paused unreachable trackers is
    left in place.
@@ -65,6 +69,12 @@ The version gate and the cache scopes are upstream's.
   Settings, Code security, or ignore the failure.
 - A merge from upstream runs upstream's workflow code with this repo's `contents: write` and
   `packages: write` token. Read the `.github/` diff first.
+
+## Upgrading from 2.8.x
+
+`drizzle-kit push --force` still prompts when a table both drops and adds columns. Without a TTY
+it fails, and the server then starts on the old schema. On this deployment
+`app_settings.encrypted_ptpimg_api_key` had to be dropped by hand before the first start of 2.16.
 
 ## Dropped on purpose
 

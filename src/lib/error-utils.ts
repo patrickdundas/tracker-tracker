@@ -92,7 +92,7 @@ export const BTN_RPC_ERROR = "BTN API returned an error"
 export const BTN_RATE_LIMITED_CAUSE = "BTN API rate limited (150 calls/hour)"
 /** @internal Used by tests. */
 export const BTN_RATE_LIMITED_ERROR =
-  "BTN is rate limiting API calls (150 an hour). If it keeps happening, polling pauses until you resume it"
+  "BTN is rate limiting API calls (150 an hour). Polling backs off to hourly retries until it clears"
 const ENVELOPE_ERROR = new RegExp(
   `^(?:${GAZELLE_STATUS_ERROR}: |${GGN_STATUS_ERROR}: |${HAWKE_REQUEST_ERROR} \\S+: |${BTN_RPC_ERROR}: )`
 )

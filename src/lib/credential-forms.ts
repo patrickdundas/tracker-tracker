@@ -292,6 +292,33 @@ export const CREDENTIAL_FORMS = {
     },
   },
 
+  tbdev: {
+    kind: "cookies",
+    example: "uid=123; pass=abc123; PHPSESSID=xyz",
+    extraCookieNames: ["PHPSESSID", "uid", "pass"],
+    hidesJoinDate: false,
+    dialog: {
+      secret: {
+        label: "Browser Cookies",
+        tooltip:
+          "TBDev sites have no API and a CAPTCHA on login, so stats are read from your logged-in session. Open DevTools (F12) → Network → any request to the site → copy the full Cookie header value.",
+        docs: true,
+        placeholder: "doccook_uid=123456; doccook_pass=abc123...; PHPSESSID=...",
+        rows: 3,
+      },
+    },
+    sheet: {
+      secret: {
+        label: "Browser Cookies",
+        tooltip:
+          "Open DevTools (F12) → Network → any request to the site → copy the full Cookie header value.",
+        docs: true,
+        placeholder: "doccook_uid=123456; doccook_pass=abc123...; PHPSESSID=...",
+        rows: 3,
+      },
+    },
+  },
+
   torrentleech: {
     kind: "login",
     hidesJoinDate: false,

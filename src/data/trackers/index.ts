@@ -56,6 +56,7 @@ export * from "./rockethd"
 export * from "./secretcinema"
 export * from "./seedcore"
 export * from "./seedpool"
+export * from "./simurg"
 export * from "./skipthecommercials"
 export * from "./sportscult"
 export * from "./torrentleech"
@@ -120,6 +121,7 @@ import { rockethd } from "./rockethd"
 import { secretcinema } from "./secretcinema"
 import { seedcore } from "./seedcore"
 import { seedpool } from "./seedpool"
+import { simurg } from "./simurg"
 import { skipthecommercials } from "./skipthecommercials"
 import { sportscult } from "./sportscult"
 import { torrentleech } from "./torrentleech"
@@ -185,6 +187,7 @@ export const ALL_TRACKERS: TrackerRegistryEntry[] = [
   secretcinema,
   seedcore,
   seedpool,
+  simurg,
   skipthecommercials,
   sportscult,
   torrentleech,

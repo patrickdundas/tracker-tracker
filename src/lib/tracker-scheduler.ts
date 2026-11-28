@@ -35,6 +35,11 @@ import {
 import { log } from "@/lib/logger"
 import { isOutboundDisabled } from "@/lib/network"
 import { dispatchNotifications } from "@/lib/notifications/dispatch"
+import {
+  isCredentialPollFailure,
+  isWithinRetryBackoff,
+  pollRetryDelayMs,
+} from "@/lib/poll-failure-policy"
 import { maskUsername } from "@/lib/privacy"
 import { recordDatabaseSize } from "@/lib/server-data"
 import { pruneTrackerOutages, recordTrackerPollFailure } from "@/lib/tracker-outages"
@@ -470,6 +475,8 @@ export async function pollTracker(
 
     try {
       const now = new Date()
+      // Only a failure a human must fix may pause. Others self-assign the column so a real pause survives.
+      const credentialFailure = isCredentialPollFailure(message)
       const [updated] = await db
         .update(trackers)
         .set({
@@ -477,7 +484,9 @@ export async function pollTracker(
           lastErrorAt: now,
           consecutiveFailures: sql`${trackers.consecutiveFailures} + 1`,
           // A pause keeps the time it began through every failed retry.
-          pausedAt: sql`COALESCE(${trackers.pausedAt}, CASE WHEN ${trackers.consecutiveFailures} + 1 >= ${POLL_FAILURE_THRESHOLD} THEN ${now.toISOString()}::timestamp END)`,
+          pausedAt: credentialFailure
+            ? sql`COALESCE(${trackers.pausedAt}, CASE WHEN ${trackers.consecutiveFailures} + 1 >= ${POLL_FAILURE_THRESHOLD} THEN ${now.toISOString()}::timestamp END)`
+            : trackers.pausedAt,
           updatedAt: now,
         })
         .where(eq(trackers.id, trackerId))
@@ -508,13 +517,18 @@ export async function pollTracker(
           `Paused tracker ${trackerId} failed again`
         )
       } else if (updated) {
+        const retryInMinutes = Math.round(
+          pollRetryDelayMs(updated.consecutiveFailures, message) / 60_000
+        )
         log.info(
           {
             trackerId,
             consecutiveFailures: updated.consecutiveFailures,
             threshold: POLL_FAILURE_THRESHOLD,
+            credentialFailure,
+            retryInMinutes,
           },
-          `Poll failure ${updated.consecutiveFailures}/${POLL_FAILURE_THRESHOLD} for tracker ${trackerId}`
+          `Poll failure ${updated.consecutiveFailures} for tracker ${trackerId}, retrying in ${retryInMinutes}m`
         )
       }
     } catch (dbError) {
@@ -664,6 +678,14 @@ export async function pollAllTrackers(encryptionKey: Buffer): Promise<void> {
           userPausedAt: tracker.userPausedAt?.toISOString() ?? null,
         },
         "skipping paused tracker"
+      )
+      return false
+    }
+    // A failed poll leaves lastPolledAt alone, so without this a failing tracker is retried every tick.
+    if (isWithinRetryBackoff(tracker, now)) {
+      log.debug(
+        { tracker: tracker.name, consecutiveFailures: tracker.consecutiveFailures },
+        "skipping tracker inside retry backoff"
       )
       return false
     }

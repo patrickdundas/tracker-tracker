@@ -10,8 +10,8 @@
 // Shared pure-function event detection checks. No framework imports, no DB imports.
 // Importable from both client-side dashboard code and server-side scheduler code.
 
-import type { NotificationEventType } from "@/lib/notifications/types"
 import { HNR_SUSTAINED_POLLS_DEFAULT, HNR_SUSTAINED_POLLS_MAX } from "@/lib/limits"
+import type { NotificationEventType } from "@/lib/notifications/types"
 import { isRedacted } from "@/lib/privacy"
 
 // ─── Ratio ───────────────────────────────────────────────────────────────────

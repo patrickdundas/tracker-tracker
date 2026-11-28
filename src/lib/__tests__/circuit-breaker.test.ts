@@ -51,6 +51,7 @@ vi.mock("@/lib/error-utils", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/error-utils")>()
   return {
     isUnreachableMessage: actual.isUnreachableMessage,
+    TRACKER_CREDENTIALS_UNREADABLE_ERROR: actual.TRACKER_CREDENTIALS_UNREADABLE_ERROR,
     sanitizeNetworkError: vi.fn((msg: string) => msg),
   }
 })
@@ -370,8 +371,29 @@ describe("pollTracker: failure path — consecutiveFailures increment", () => {
     const arg = (failureSetCall as unknown[])[0] as Record<string, unknown>
     // consecutiveFailures must be an actual Drizzle SQL expression, not a literal number
     expect(arg.consecutiveFailures).toBeInstanceOf(SQL)
-    // pausedAt must also be a Drizzle SQL expression (CASE … END), not a raw value
-    expect(arg.pausedAt).toBeInstanceOf(SQL)
+    // "Connection refused" is transient: pausedAt is a self-assign of the column,
+    // never a literal that could clobber a genuine pause.
+    const { trackers } = await import("@/lib/db/schema")
+    expect(arg.pausedAt).toBe(trackers.pausedAt)
+  })
+
+  it("uses the CASE expression to pause only on a credential failure", async () => {
+    ;(db.select as ReturnType<typeof vi.fn>).mockReturnValue(
+      mockSelectOnce([makeTrackerRow({ consecutiveFailures: 3 })])
+    )
+    // sanitizeNetworkError is mocked to an identity, so throw the phrase it would produce.
+    mockFailureAdapter("Session expired")
+    const updateChain = mockUpdateChain([
+      { consecutiveFailures: POLL_FAILURE_THRESHOLD, pausedAt: new Date() },
+    ])
+
+    await pollTracker(1, MOCK_KEY, false, undefined)
+
+    const arg = updateChain.set.mock.calls
+      .map((call: unknown[]) => call[0] as Record<string, unknown>)
+      .find((set) => set.lastError !== undefined)
+    expect(arg?.lastError).toBe("Session expired")
+    expect(arg?.pausedAt).toBeInstanceOf(SQL)
   })
 
   // An empty API token decrypts cleanly (crypto.ts accepts a zero-length
@@ -460,6 +482,7 @@ describe("pollTracker: failure path — consecutiveFailures increment", () => {
     })
 
     it("keeps the time the pause began", async () => {
+      mockFailureAdapter("Authentication failed")
       const updateChain = mockUpdateChain([
         { consecutiveFailures: POLL_FAILURE_THRESHOLD + 1, pausedAt },
       ])
@@ -671,6 +694,87 @@ describe("pollAllTrackers: skips paused trackers", () => {
 
     // Snapshot insert confirms the tracker was polled
     expect(insertChain.values).toHaveBeenCalled()
+  })
+})
+
+describe("pollAllTrackers: backoff for a tracker failing without a pause", () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  async function runWith(tracker: ReturnType<typeof makeTrackerRow>) {
+    const settingsChain = {
+      from: vi.fn().mockReturnValue({
+        limit: vi.fn().mockResolvedValue([
+          {
+            storeUsernames: true,
+            snapshotRetentionDays: null,
+            trackerPollIntervalMinutes: 60,
+            proxyEnabled: false,
+            proxyType: "socks5",
+            proxyHost: null,
+            proxyPort: 1080,
+            proxyUsername: null,
+            encryptedProxyPassword: null,
+          },
+        ]),
+      }),
+    }
+    const trackersChain = {
+      from: vi.fn().mockReturnValue({ where: vi.fn().mockResolvedValue([tracker]) }),
+    }
+    const detail = mockSelectOnce([tracker])
+    ;(db.select as ReturnType<typeof vi.fn>)
+      .mockReturnValueOnce(settingsChain)
+      .mockReturnValueOnce(trackersChain)
+      .mockReturnValue({ from: vi.fn().mockReturnValue(detail) })
+    ;(decrypt as ReturnType<typeof vi.fn>).mockReturnValue("plain-token")
+    mockSuccessAdapter()
+    mockUpdateChain()
+    const insertChain = mockInsertChain()
+    await pollAllTrackers(MOCK_KEY)
+    return insertChain
+  }
+
+  const minutesAgo = (m: number) => new Date(Date.now() - m * 60_000)
+
+  it("skips a failing tracker inside its backoff window", async () => {
+    const insertChain = await runWith(
+      makeTrackerRow({
+        pausedAt: null,
+        lastPolledAt: minutesAgo(180),
+        consecutiveFailures: 3, // 20 minute backoff
+        lastError: "Request timed out",
+        lastErrorAt: minutesAgo(10),
+      })
+    )
+    expect(insertChain.values).not.toHaveBeenCalled()
+  })
+
+  it("retries a failing tracker once its backoff has passed", async () => {
+    const insertChain = await runWith(
+      makeTrackerRow({
+        pausedAt: null,
+        lastPolledAt: minutesAgo(180),
+        consecutiveFailures: 3,
+        lastError: "Request timed out",
+        lastErrorAt: minutesAgo(25),
+      })
+    )
+    expect(insertChain.values).toHaveBeenCalled()
+  })
+
+  it("holds a rate-limited tracker for the full hour", async () => {
+    const insertChain = await runWith(
+      makeTrackerRow({
+        pausedAt: null,
+        lastPolledAt: minutesAgo(180),
+        consecutiveFailures: 1,
+        lastError: "IP temporarily banned by tracker",
+        lastErrorAt: minutesAgo(30),
+      })
+    )
+    expect(insertChain.values).not.toHaveBeenCalled()
   })
 })
 

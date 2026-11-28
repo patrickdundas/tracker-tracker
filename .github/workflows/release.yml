@@ -1,6 +1,6 @@
 # .github/workflows/release.yml
 #
-# Multi-arch release build.
+# Release build. Publishes to GHCR only, linux/amd64 only (fork).
 
 name: Release
 
@@ -14,7 +14,6 @@ permissions:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
-  DOCKERHUB_IMAGE: docker.io/jordyjordy/tracker-tracker
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -93,8 +92,6 @@ jobs:
         include:
           - platform: linux/amd64
             runner: ubuntu-latest
-          - platform: linux/arm64
-            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
 
@@ -112,12 +109,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v4
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
       # No setup-qemu-action: each runner builds its own native architecture.
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -128,7 +119,7 @@ jobs:
         with:
           context: .
           platforms: ${{ matrix.platform }}
-          outputs: type=image,"name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},${{ env.DOCKERHUB_IMAGE }}",push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,"name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}",push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=release-${{ steps.plat.outputs.pair }}
           cache-to: type=gha,mode=max,scope=release-${{ steps.plat.outputs.pair }}
 
@@ -179,12 +170,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v4
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
@@ -193,27 +178,23 @@ jobs:
         env:
           VERSION: ${{ needs.gate.outputs.version }}
           GHCR_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          HUB_IMAGE: ${{ env.DOCKERHUB_IMAGE }}
         run: |
           set -euo pipefail
           if [ -z "$(ls -A .)" ]; then
             echo "::error::No digests were produced by the build jobs."
             exit 1
           fi
-          # Each file is named after one platform's image digest. The digests
-          # are identical in both registries because a single push produced them.
-          for image in "$GHCR_IMAGE" "$HUB_IMAGE"; do
-            refs=""
-            for digest in *; do
-              refs="${refs} ${image}@sha256:${digest}"
-            done
-            echo "Creating ${image}:${VERSION} from:${refs}"
-            # shellcheck disable=SC2086
-            docker buildx imagetools create \
-              -t "${image}:${VERSION}" \
-              -t "${image}:latest" \
-              ${refs}
+          # Each file is named after one platform's image digest.
+          refs=""
+          for digest in *; do
+            refs="${refs} ${GHCR_IMAGE}@sha256:${digest}"
           done
+          echo "Creating ${GHCR_IMAGE}:${VERSION} from:${refs}"
+          # shellcheck disable=SC2086
+          docker buildx imagetools create \
+            -t "${GHCR_IMAGE}:${VERSION}" \
+            -t "${GHCR_IMAGE}:latest" \
+            ${refs}
 
       - name: Run Trivy vulnerability scanner
         uses: aquasecurity/trivy-action@v0.36.0
@@ -223,9 +204,11 @@ jobs:
           output: trivy-results.sarif
           severity: CRITICAL,HIGH
           ignore-unfixed: true
+          exit-code: "0"
           trivyignores: .trivyignore
 
       - name: Upload Trivy results to GitHub Security
+        if: always()
         uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: trivy-results.sarif
@@ -270,10 +253,3 @@ jobs:
           body: ${{ steps.changelog.outputs.notes }}
           generate_release_notes: false
           files: sbom-tracker-tracker.spdx.json
-
-      - name: Sync README to Docker Hub
-        uses: peter-evans/dockerhub-description@v5
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-          repository: jordyjordy/tracker-tracker

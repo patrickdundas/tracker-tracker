@@ -189,6 +189,28 @@ describe("detectEvents new event types", () => {
     vi.useRealTimers()
   })
 
+  it("fires 'hit_and_run' on the single-step rise when no history is supplied", async () => {
+    const { detectEvents } = await import("@/lib/notifications/dispatch")
+    const ctx = makeContext({ previousHnrs: 0, currentHnrs: 1 })
+    expect(detectEvents(ctx, makeTarget({ notifyHitAndRun: true }))).toContain("hit_and_run")
+  })
+
+  it("holds 'hit_and_run' until the rise has lasted the default 6 polls", async () => {
+    const { detectEvents } = await import("@/lib/notifications/dispatch")
+    const target = makeTarget({ notifyHitAndRun: true, thresholds: null })
+    const early = makeContext({ previousHnrs: 0, currentHnrs: 1, recentHnrs: [1, 1, 1, 1, 1, 0] })
+    const done = makeContext({ previousHnrs: 1, currentHnrs: 1, recentHnrs: [1, 1, 1, 1, 1, 1, 0] })
+    expect(detectEvents(early, target)).not.toContain("hit_and_run")
+    expect(detectEvents(done, target)).toContain("hit_and_run")
+  })
+
+  it("honours thresholds.hnrSustainedPolls", async () => {
+    const { detectEvents } = await import("@/lib/notifications/dispatch")
+    const target = makeTarget({ notifyHitAndRun: true, thresholds: { hnrSustainedPolls: 2 } })
+    const ctx = makeContext({ previousHnrs: 1, currentHnrs: 1, recentHnrs: [1, 1, 0] })
+    expect(detectEvents(ctx, target)).toContain("hit_and_run")
+  })
+
   it("fires 'warned' when warned transitions false → true", async () => {
     const { detectEvents } = await import("@/lib/notifications/dispatch")
     const ctx = makeContext({ previousWarned: false, currentWarned: true })

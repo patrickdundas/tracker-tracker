@@ -25,6 +25,7 @@ import {
 import { errMsg, isDecryptionError, sanitizeNetworkError } from "@/lib/error-utils"
 import { localDateStr, trackerDateStr } from "@/lib/formatters"
 import {
+  HNR_HISTORY_POLLS,
   POLL_BATCH_TOLERANCE_MS,
   POLL_CYCLE_DEADLINE_MS,
   POLL_FAILURE_THRESHOLD,
@@ -234,8 +235,8 @@ export async function pollTracker(
       await db.update(trackers).set(metaUpdates).where(eq(trackers.id, tracker.id))
     }
 
-    // Fetch previous snapshot before inserting the new one (used for change detection in notifications)
-    const [previousSnapshot] = await db
+    // Previous snapshots before the insert, for change detection. Extra rows feed only the HnR debounce.
+    const previousSnapshots = await db
       .select({
         ratio: trackerSnapshots.ratio,
         hitAndRuns: trackerSnapshots.hitAndRuns,
@@ -248,7 +249,8 @@ export async function pollTracker(
       .from(trackerSnapshots)
       .where(eq(trackerSnapshots.trackerId, tracker.id))
       .orderBy(desc(trackerSnapshots.polledAt))
-      .limit(1)
+      .limit(HNR_HISTORY_POLLS)
+    const [previousSnapshot] = previousSnapshots
 
     await db.insert(trackerSnapshots).values({
       trackerId: tracker.id,
@@ -329,6 +331,7 @@ export async function pollTracker(
           previousRatio: previousSnapshot?.ratio ?? null,
           currentHnrs: stats.hitAndRuns,
           previousHnrs: previousSnapshot?.hitAndRuns ?? null,
+          recentHnrs: [stats.hitAndRuns, ...previousSnapshots.map((s) => s.hitAndRuns)],
           currentBufferBytes: stats.bufferBytes,
           previousBufferBytes: previousSnapshot?.bufferBytes ?? null,
           trackerDown: false,

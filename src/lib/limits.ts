@@ -187,6 +187,12 @@ export const VIP_EXPIRING_DAYS_DEFAULT = 7
 export const UNSATISFIED_LIMIT_PCT_DEFAULT = 80
 export const RATIO_DROP_DELTA_DEFAULT = 0.1
 export const BUFFER_MILESTONE_DEFAULT_BYTES = 10_737_418_240
+/** Measured on TorrentLeech: its live HnR counter blipped for runs of 5, 4, 2 and 4 hourly polls. */
+export const HNR_SUSTAINED_POLLS_DEFAULT = 6
+/** Larger values could never be satisfied by the fetched history, so checkHnrSustained clamps. */
+export const HNR_SUSTAINED_POLLS_MAX = 12
+/** Snapshots the poll path loads: the longest run plus the sample before it. */
+export const HNR_HISTORY_POLLS = HNR_SUSTAINED_POLLS_MAX + 1
 
 // ─── Misc ─────────────────────────────────────────────────────────────────────
 export const QUICKLINK_SLUGS_MAX = 100

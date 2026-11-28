@@ -28,6 +28,7 @@ export interface NotificationThresholds {
   bonusCapLimit?: number // default 99999, used for MAM specifically
   vipExpiringDays?: number // default 7
   unsatisfiedLimitPercent?: number // default 80
+  hnrSustainedPolls?: number // default 6, consecutive polls an HnR rise must hold
 }
 
 export interface DiscordConfig {
@@ -64,6 +65,8 @@ export interface SnapshotContext {
   previousRatio: number | null
   currentHnrs: number | null
   previousHnrs: number | null
+  // Newest-first HnR samples including the current one. Without it the single-step check runs.
+  recentHnrs?: (number | null)[]
   currentBufferBytes: bigint | null
   previousBufferBytes: bigint | null
   trackerDown: boolean
@@ -108,6 +111,7 @@ export function parseThresholds(raw: unknown): NotificationThresholds {
     ...(typeof r.unsatisfiedLimitPercent === "number"
       ? { unsatisfiedLimitPercent: r.unsatisfiedLimitPercent }
       : {}),
+    ...(typeof r.hnrSustainedPolls === "number" ? { hnrSustainedPolls: r.hnrSustainedPolls } : {}),
   }
 }
 

@@ -31,6 +31,7 @@ import {
   checkBufferMilestoneCrossed,
   checkDownloadDisabled,
   checkHnrIncrease,
+  checkHnrSustained,
   checkRankChange,
   checkRatioBelowMinimumTransition,
   checkRatioDelta,
@@ -242,8 +243,12 @@ export function detectEvents(
     events.push("ratio_drop")
   }
 
-  if (target.notifyHitAndRun && checkHnrIncrease(ctx.previousHnrs, ctx.currentHnrs)) {
-    events.push("hit_and_run")
+  if (target.notifyHitAndRun) {
+    const hnrFired =
+      ctx.recentHnrs && ctx.recentHnrs.length > 0
+        ? checkHnrSustained(ctx.recentHnrs, thresholds.hnrSustainedPolls)
+        : checkHnrIncrease(ctx.previousHnrs, ctx.currentHnrs)
+    if (hnrFired) events.push("hit_and_run")
   }
 
   if (target.notifyTrackerDown && ctx.trackerDown) {

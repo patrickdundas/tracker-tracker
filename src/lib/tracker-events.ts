@@ -2,7 +2,7 @@
 //
 // Functions: checkRatioBelowMinimum, checkRatioDelta, checkRatioBelowMinimumTransition,
 //            checkTrackerError, checkWarnedTransition, checkZeroSeeding,
-//            checkHnrIncrease, checkBufferMilestoneCrossed, checkRankChange,
+//            checkHnrIncrease, checkHnrSustained, checkBufferMilestoneCrossed, checkRankChange,
 //            checkAnniversaryMilestone, checkBonusCapReached, checkVipExpiringSoon,
 //            checkUnsatisfiedLimitApproaching, checkActiveHnrs, checkDownloadDisabled,
 //            EVENT_SNOOZE_MS
@@ -11,6 +11,7 @@
 // Importable from both client-side dashboard code and server-side scheduler code.
 
 import type { NotificationEventType } from "@/lib/notifications/types"
+import { HNR_SUSTAINED_POLLS_DEFAULT, HNR_SUSTAINED_POLLS_MAX } from "@/lib/limits"
 import { isRedacted } from "@/lib/privacy"
 
 // ─── Ratio ───────────────────────────────────────────────────────────────────
@@ -79,6 +80,34 @@ export function checkZeroSeeding(
 export function checkHnrIncrease(previousHnrs: number | null, currentHnrs: number | null): boolean {
   if (previousHnrs === null || currentHnrs === null) return false
   return currentHnrs > previousHnrs
+}
+
+/**
+ * Debounced checkHnrIncrease: fires once, on the poll where an increase has held for
+ * `requiredPolls` consecutive polls. Some trackers (TorrentLeech) report a live
+ * "not currently satisfying" count that blips 0 -> 1 -> 0; a real strike never clears.
+ * `history` is newest-first and includes the current value.
+ */
+export function checkHnrSustained(
+  history: (number | null)[],
+  requiredPolls: number = HNR_SUSTAINED_POLLS_DEFAULT
+): boolean {
+  const requested = Number.isFinite(requiredPolls)
+    ? Math.floor(requiredPolls)
+    : HNR_SUSTAINED_POLLS_DEFAULT
+  const n = Math.min(HNR_SUSTAINED_POLLS_MAX, Math.max(1, requested))
+
+  // The run's n samples plus the one before it, to prove an increase happened.
+  if (history.length < n + 1) return false
+
+  const window = history.slice(0, n + 1)
+  if (window.some((v) => v === null || v === undefined)) return false
+  const values = window as number[]
+
+  const raised = values[n - 1] // oldest sample of the candidate run
+  const baseline = values[n]
+  if (raised <= baseline) return false
+  return values.slice(0, n - 1).every((v) => v >= raised)
 }
 
 export function checkBufferMilestoneCrossed(

@@ -104,6 +104,16 @@ describe("parseTbdevCredentials", () => {
     expect(creds.userAgent).toBe("Mozilla/5.0 TestUA")
   })
 
+  it("accepts a numeric userId from a legacy blob", () => {
+    const creds = parseTbdevCredentials(
+      JSON.stringify({ cookie: "doccook_pass=abc; PHPSESSID=xyz", userId: 12345 })
+    )
+    expect(creds.userId).toBe("12345")
+    expect(
+      parseTbdevCredentials(JSON.stringify({ cookie: "pass=abc", userId: "777" })).userId
+    ).toBe("777")
+  })
+
   it("derives the user id from a site-prefixed uid cookie", () => {
     const creds = parseTbdevCredentials(
       JSON.stringify({ cookie: "doccook_uid=25971; doccook_pass=abc; PHPSESSID=xyz" })

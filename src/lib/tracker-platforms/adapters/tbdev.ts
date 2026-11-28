@@ -49,10 +49,10 @@ function userIdFromCookie(cookies: string): string | null {
 /** @internal Used by tests. */
 export function parseTbdevCredentials(apiToken: string): TbdevCredentials {
   // Every field is optional here because the legacy shape names the cookie `cookie`.
+  // userId is read unchecked below: legacy rows may store it as a number.
   const raw = parseCredentialJson(apiToken, "TBDev", [] as const, [
     "cookies",
     "cookie",
-    "userId",
     "userAgent",
   ] as const)
 
@@ -63,7 +63,9 @@ export function parseTbdevCredentials(apiToken: string): TbdevCredentials {
     example: "uid=123; pass=abc123; PHPSESSID=xyz",
   })
 
-  const userId = raw.userId?.trim() || userIdFromCookie(cookies) || ""
+  const rawId = (raw as { userId?: unknown }).userId
+  const explicitId = typeof rawId === "number" ? String(rawId) : typeof rawId === "string" ? rawId.trim() : ""
+  const userId = explicitId || userIdFromCookie(cookies) || ""
   if (!userId) {
     throw new Error(
       'TBDev credentials: could not determine userId. Add it explicitly, e.g. {"cookies": "...", "userId": "12345"}'

@@ -1,16 +1,18 @@
 // src/app/api/trackers/test-connection/test-connection-route.test.ts
 //
-// Tests for POST /api/trackers/test-connection
-// Focuses on the three new behaviors added in the AvistaZ connection fix:
-//   1. Returns sanitized actual error instead of generic "Tracker test failed"
-//   2. Logs platform, baseUrl, and raw error in the msg field
-//   3. Wires proxy settings from appSettings (DB load -> buildProxyAgentFromSettings)
+// Tests for POST /api/trackers/test-connection: sanitized error responses,
+// raw-error logging and proxy wiring from appSettings. The body names a registry
+// slug, and the entry settles URL, platform and API path, so a slug the tracker
+// list does not carry, or a defunct one, is refused before anything is sent.
 
 import { NextResponse } from "next/server"
 import { beforeEach, describe, expect, it, vi } from "vitest"
+import { getTrackerBySlug, TRACKER_REGISTRY } from "@/data/tracker-registry"
+import { ALL_TRACKERS } from "@/data/trackers"
 import { authenticate, decodeKey, parseJsonBody } from "@/lib/api-helpers"
 import { db } from "@/lib/db"
 import { log } from "@/lib/logger"
+import { TRACKER_DEFUNCT_ERROR, TRACKER_UNLINKED_ERROR } from "@/lib/tracker-status"
 import { buildProxyAgentFromSettings } from "@/lib/tunnel"
 import { POST } from "./route"
 
@@ -29,7 +31,6 @@ vi.mock("@/lib/api-helpers", async (importOriginal) => {
       .mockReturnValue(
         Buffer.from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "hex")
       ),
-    validateHttpUrl: vi.fn().mockReturnValue(null),
     validateMaxLength: vi.fn().mockReturnValue(null),
   }
 })
@@ -66,8 +67,8 @@ vi.mock("@/lib/logger", () => ({
 // Mock all adapters via the adapters barrel. The test-connection route calls
 // getAdapter(platform).fetchStats(...). We intercept at the adapter level so
 // we can control success vs failure per test.
-vi.mock("@/lib/adapters", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/adapters")>()
+vi.mock("@/lib/tracker-platforms", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/tracker-platforms")>()
   return {
     ...actual,
     getAdapter: vi.fn().mockReturnValue({
@@ -92,9 +93,8 @@ function makeRequest(body: Record<string, unknown>): Request {
 }
 
 const VALID_BODY = {
-  baseUrl: "https://avistaz.to",
+  slug: "aither",
   apiToken: "some-token",
-  platformType: "unit3d",
 }
 
 function mockDbSettings(settings?: Record<string, unknown> | null) {
@@ -153,42 +153,99 @@ describe("POST /api/trackers/test-connection — input validation", () => {
     })
   })
 
-  it("returns 400 when baseUrl is missing", async () => {
-    ;(parseJsonBody as ReturnType<typeof vi.fn>).mockResolvedValue({
-      apiToken: "some-token",
-      platformType: "unit3d",
-    })
-    const res = await POST(makeRequest({ apiToken: "some-token" }))
-    const body = await res.json()
-    expect(res.status).toBe(400)
-    expect(body.error).toMatch(/baseUrl.*required|required.*baseUrl/i)
-  })
-
   it("returns 400 when apiToken is missing", async () => {
-    ;(parseJsonBody as ReturnType<typeof vi.fn>).mockResolvedValue({
-      baseUrl: "https://avistaz.to",
-      platformType: "unit3d",
-    })
-    const res = await POST(makeRequest({ baseUrl: "https://avistaz.to" }))
+    ;(parseJsonBody as ReturnType<typeof vi.fn>).mockResolvedValue({ slug: "aither" })
+    const res = await POST(makeRequest({ slug: "aither" }))
     const body = await res.json()
     expect(res.status).toBe(400)
-    expect(body.error).toMatch(/required/)
+    expect(body.error).toBe("apiToken is required")
   })
 
-  it("returns 400 when platformType is not in VALID_PLATFORM_TYPES", async () => {
-    // validateHttpUrl and validateMaxLength are vi.fn() returning null (pass-through),
-    // so only the platform check fires here.
-    ;(parseJsonBody as ReturnType<typeof vi.fn>).mockResolvedValue({
-      baseUrl: "https://avistaz.to",
-      apiToken: "tok",
-      platformType: "notaplatform",
-    })
-    const res = await POST(
-      makeRequest({ baseUrl: "https://avistaz.to", apiToken: "tok", platformType: "notaplatform" })
+  // Nothing in the body but the slug can choose where the token goes.
+  it.each([
+    [
+      "no slug, only a stored address",
+      { baseUrl: "https://aither.cc", platformType: "unit3d" },
+      TRACKER_UNLINKED_ERROR,
+    ],
+    ["a slug the tracker list does not carry", { slug: "no-such-tracker" }, TRACKER_UNLINKED_ERROR],
+    [
+      "a draft entry's slug",
+      { slug: ALL_TRACKERS.find((t) => t.draft)?.slug },
+      TRACKER_UNLINKED_ERROR,
+    ],
+    [
+      "a defunct entry's slug",
+      { slug: TRACKER_REGISTRY.find((t) => t.defunct)?.slug },
+      TRACKER_DEFUNCT_ERROR,
+    ],
+  ])("refuses a body with %s before sending anything", async (_form, fields, error) => {
+    expect(Object.values(fields), "the registry has no such entry left to test with").not.toContain(
+      undefined
     )
-    const body = await res.json()
+    const body = { ...fields, apiToken: "some-token" }
+    ;(parseJsonBody as ReturnType<typeof vi.fn>).mockResolvedValue(body)
+    const { getAdapter } = await import("@/lib/tracker-platforms")
+
+    const res = await POST(makeRequest(body))
+
     expect(res.status).toBe(400)
-    expect(body.error).toMatch(/platform/i)
+    await expect(res.json()).resolves.toEqual({ error })
+    expect(getAdapter).not.toHaveBeenCalled()
+    expect(db.select).not.toHaveBeenCalled()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Registry slug form
+// ---------------------------------------------------------------------------
+
+describe("POST /api/trackers/test-connection by registry slug", () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    ;(authenticate as ReturnType<typeof vi.fn>).mockResolvedValue({
+      encryptionKey: VALID_KEY,
+    })
+  })
+
+  it("takes the URL, platform and API path from the entry, not from the body", async () => {
+    mockDbSettings()
+    ;(parseJsonBody as ReturnType<typeof vi.fn>).mockResolvedValue({
+      slug: "orpheus",
+      apiToken: "some-token",
+      baseUrl: "http://127.0.0.1:8080",
+      platformType: "unit3d",
+    })
+
+    const { getAdapter } = await import("@/lib/tracker-platforms")
+    const res = await POST(makeRequest({ slug: "orpheus", apiToken: "some-token" }))
+
+    expect(res.status).toBe(200)
+    expect(getAdapter).toHaveBeenCalledWith("gazelle")
+    const resolved = vi.mocked(getAdapter).mock.results[0]?.value as {
+      fetchStats: ReturnType<typeof vi.fn>
+    }
+    expect(resolved.fetchStats).toHaveBeenCalledWith(
+      "https://orpheus.network",
+      "some-token",
+      "/ajax.php",
+      expect.anything()
+    )
+  })
+
+  it("passes the entry to buildFetchOptions so its auth options apply", async () => {
+    mockDbSettings()
+    ;(parseJsonBody as ReturnType<typeof vi.fn>).mockResolvedValue({
+      slug: "orpheus",
+      apiToken: "some-token",
+    })
+
+    const { buildFetchOptions } = await import("@/lib/tracker-platforms")
+    await POST(makeRequest({ slug: "orpheus", apiToken: "some-token" }))
+
+    expect(buildFetchOptions).toHaveBeenCalledWith(
+      expect.objectContaining({ entry: getTrackerBySlug("orpheus") })
+    )
   })
 })
 
@@ -230,7 +287,7 @@ describe("POST /api/trackers/test-connection — success", () => {
 })
 
 // ---------------------------------------------------------------------------
-// Error response — sanitized actual error (change 1 of 3)
+// Error response, sanitized actual error
 // ---------------------------------------------------------------------------
 
 describe("POST /api/trackers/test-connection — sanitized error response", () => {
@@ -244,7 +301,7 @@ describe("POST /api/trackers/test-connection — sanitized error response", () =
 
   it("returns sanitized ECONNREFUSED message instead of generic fallback", async () => {
     mockDbSettings()
-    const { getAdapter } = await import("@/lib/adapters")
+    const { getAdapter } = await import("@/lib/tracker-platforms")
     ;(getAdapter as ReturnType<typeof vi.fn>).mockReturnValueOnce({
       fetchStats: vi
         .fn()
@@ -262,7 +319,7 @@ describe("POST /api/trackers/test-connection — sanitized error response", () =
 
   it("returns sanitized timeout message instead of generic fallback", async () => {
     mockDbSettings()
-    const { getAdapter } = await import("@/lib/adapters")
+    const { getAdapter } = await import("@/lib/tracker-platforms")
     ;(getAdapter as ReturnType<typeof vi.fn>).mockReturnValueOnce({
       fetchStats: vi.fn().mockRejectedValueOnce(new Error("Request to avistaz.to timed out")),
     })
@@ -277,9 +334,9 @@ describe("POST /api/trackers/test-connection — sanitized error response", () =
 
   it("returns sanitized auth failure message for 401 errors", async () => {
     mockDbSettings()
-    const { getAdapter } = await import("@/lib/adapters")
+    const { getAdapter } = await import("@/lib/tracker-platforms")
     ;(getAdapter as ReturnType<typeof vi.fn>).mockReturnValueOnce({
-      fetchStats: vi.fn().mockRejectedValueOnce(new Error("HTTP 401 Unauthorized")),
+      fetchStats: vi.fn().mockRejectedValueOnce(new Error("Tracker API error: 401 Unauthorized")),
     })
 
     const res = await POST(makeRequest(VALID_BODY))
@@ -289,13 +346,16 @@ describe("POST /api/trackers/test-connection — sanitized error response", () =
     expect(body.error).toBe("Authentication failed")
   })
 
-  it("returns sanitized proxy error message when error contains 'proxy'", async () => {
-    // Use a message that only triggers the proxy branch, not an earlier branch.
-    // sanitizeNetworkError checks ECONNREFUSED before proxy, so use a proxy-only phrase.
+  it("returns sanitized proxy error message for a proxied request that failed", async () => {
+    // classifyProxyFetchError's wording, with a reason no earlier rule reads.
     mockDbSettings()
-    const { getAdapter } = await import("@/lib/adapters")
+    const { getAdapter } = await import("@/lib/tracker-platforms")
     ;(getAdapter as ReturnType<typeof vi.fn>).mockReturnValueOnce({
-      fetchStats: vi.fn().mockRejectedValueOnce(new Error("Failed to connect via proxy server")),
+      fetchStats: vi
+        .fn()
+        .mockRejectedValueOnce(
+          new Error("Failed to connect to aither.cc via proxy: Socket closed")
+        ),
     })
 
     const res = await POST(makeRequest(VALID_BODY))
@@ -307,7 +367,7 @@ describe("POST /api/trackers/test-connection — sanitized error response", () =
 
   it("returns 'Tracker test failed' fallback for truly unrecognized errors", async () => {
     mockDbSettings()
-    const { getAdapter } = await import("@/lib/adapters")
+    const { getAdapter } = await import("@/lib/tracker-platforms")
     ;(getAdapter as ReturnType<typeof vi.fn>).mockReturnValueOnce({
       fetchStats: vi
         .fn()
@@ -324,9 +384,9 @@ describe("POST /api/trackers/test-connection — sanitized error response", () =
   })
 
   it("does not leak raw error messages or internal details to the client", async () => {
-    const rawMessage = "ECONNREFUSED 104.21.0.1:443 — secret-internal-ip"
+    const rawMessage = "ECONNREFUSED 104.21.0.1:443 - secret-internal-ip"
     mockDbSettings()
-    const { getAdapter } = await import("@/lib/adapters")
+    const { getAdapter } = await import("@/lib/tracker-platforms")
     ;(getAdapter as ReturnType<typeof vi.fn>).mockReturnValueOnce({
       fetchStats: vi.fn().mockRejectedValueOnce(new Error(rawMessage)),
     })
@@ -341,7 +401,7 @@ describe("POST /api/trackers/test-connection — sanitized error response", () =
 })
 
 // ---------------------------------------------------------------------------
-// Error logging — platform, baseUrl, raw error in log (change 2 of 3)
+// Error logging, platform, baseUrl, raw error in log
 // ---------------------------------------------------------------------------
 
 describe("POST /api/trackers/test-connection — error log enrichment", () => {
@@ -352,46 +412,27 @@ describe("POST /api/trackers/test-connection — error log enrichment", () => {
     })
   })
 
-  it("logs platform in the warn payload when adapter throws", async () => {
-    ;(parseJsonBody as ReturnType<typeof vi.fn>).mockResolvedValue({
-      ...VALID_BODY,
-      platformType: "nebulance",
-    })
+  it("logs the entry's platform and address in the warn payload when adapter throws", async () => {
+    const body = { slug: "anthelion", apiToken: "some-token" }
+    ;(parseJsonBody as ReturnType<typeof vi.fn>).mockResolvedValue(body)
     mockDbSettings()
-    const { getAdapter } = await import("@/lib/adapters")
+    const { getAdapter } = await import("@/lib/tracker-platforms")
     ;(getAdapter as ReturnType<typeof vi.fn>).mockReturnValueOnce({
       fetchStats: vi.fn().mockRejectedValueOnce(new Error("ECONNREFUSED")),
     })
 
-    await POST(makeRequest({ ...VALID_BODY, platformType: "nebulance" }))
+    await POST(makeRequest(body))
 
     expect(log.warn).toHaveBeenCalledOnce()
     const [payload] = (log.warn as ReturnType<typeof vi.fn>).mock.calls[0]
-    expect(payload).toMatchObject({ platform: "nebulance" })
-  })
-
-  it("logs baseUrl in the warn payload when adapter throws", async () => {
-    ;(parseJsonBody as ReturnType<typeof vi.fn>).mockResolvedValue({
-      ...VALID_BODY,
-      baseUrl: "https://nebulance.io",
-    })
-    mockDbSettings()
-    const { getAdapter } = await import("@/lib/adapters")
-    ;(getAdapter as ReturnType<typeof vi.fn>).mockReturnValueOnce({
-      fetchStats: vi.fn().mockRejectedValueOnce(new Error("ECONNREFUSED")),
-    })
-
-    await POST(makeRequest({ ...VALID_BODY, baseUrl: "https://nebulance.io" }))
-
-    const [payload] = (log.warn as ReturnType<typeof vi.fn>).mock.calls[0]
-    expect(payload).toMatchObject({ baseUrl: "https://nebulance.io" })
+    expect(payload).toMatchObject({ platform: "nebulance", baseUrl: "https://anthelion.me" })
   })
 
   it("logs the raw (unsanitized) error in the warn payload", async () => {
     const rawMsg = "Failed to connect to avistaz.to: ECONNREFUSED 104.21.0.1:443"
     ;(parseJsonBody as ReturnType<typeof vi.fn>).mockResolvedValue(VALID_BODY)
     mockDbSettings()
-    const { getAdapter } = await import("@/lib/adapters")
+    const { getAdapter } = await import("@/lib/tracker-platforms")
     ;(getAdapter as ReturnType<typeof vi.fn>).mockReturnValueOnce({
       fetchStats: vi.fn().mockRejectedValueOnce(new Error(rawMsg)),
     })
@@ -399,7 +440,7 @@ describe("POST /api/trackers/test-connection — error log enrichment", () => {
     await POST(makeRequest(VALID_BODY))
 
     const [payload] = (log.warn as ReturnType<typeof vi.fn>).mock.calls[0]
-    // The raw message (with IP, ECONNREFUSED) must appear in the log, NOT in the response
+    // The raw message (with IP, ECONNREFUSED) must appear in the log, not in the response
     expect(payload.error).toContain("ECONNREFUSED")
     expect(payload.error).toBe(rawMsg)
   })
@@ -415,7 +456,7 @@ describe("POST /api/trackers/test-connection — error log enrichment", () => {
 })
 
 // ---------------------------------------------------------------------------
-// Proxy wiring (change 3 of 3)
+// Proxy wiring
 // ---------------------------------------------------------------------------
 
 describe("POST /api/trackers/test-connection — proxy wiring", () => {
@@ -461,7 +502,7 @@ describe("POST /api/trackers/test-connection — proxy wiring", () => {
     expect(decodeKey).toHaveBeenCalled()
     expect(buildProxyAgentFromSettings).toHaveBeenCalledOnce()
     const [, calledKey] = (buildProxyAgentFromSettings as ReturnType<typeof vi.fn>).mock.calls[0]
-    // decodeKey mock returns a Buffer — verify that Buffer was passed
+    // decodeKey mock returns a Buffer, verify that Buffer was passed
     expect(Buffer.isBuffer(calledKey)).toBe(true)
   })
 
@@ -470,12 +511,12 @@ describe("POST /api/trackers/test-connection — proxy wiring", () => {
     ;(buildProxyAgentFromSettings as ReturnType<typeof vi.fn>).mockReturnValueOnce(fakeAgent)
     mockDbSettings({ proxyEnabled: true, proxyHost: "proxy.internal" })
 
-    const { buildFetchOptions } = await import("@/lib/adapters")
+    const { buildFetchOptions } = await import("@/lib/tracker-platforms")
 
     await POST(makeRequest(VALID_BODY))
 
     expect(buildFetchOptions).toHaveBeenCalledOnce()
-    const [, optsArg] = (buildFetchOptions as ReturnType<typeof vi.fn>).mock.calls[0]
+    const [optsArg] = (buildFetchOptions as ReturnType<typeof vi.fn>).mock.calls[0]
     expect(optsArg).toMatchObject({ proxyAgent: fakeAgent })
   })
 
@@ -486,10 +527,9 @@ describe("POST /api/trackers/test-connection — proxy wiring", () => {
     const res = await POST(makeRequest(VALID_BODY))
     const body = await res.json()
 
-    // Should succeed — proxy is optional
+    // Should succeed, proxy is optional
     expect(res.status).toBe(200)
     expect(body.success).toBe(true)
-    // buildProxyAgentFromSettings should NOT have been called when settings row is absent
     expect(buildProxyAgentFromSettings).not.toHaveBeenCalled()
   })
 
@@ -502,5 +542,84 @@ describe("POST /api/trackers/test-connection — proxy wiring", () => {
 
     expect(res.status).toBe(200)
     expect(body.success).toBe(true)
+  })
+
+  it.each<[string, Record<string, unknown> | null]>([
+    ["the proxy is off", { proxyEnabled: false }],
+    ["there is no settings row", null],
+  ])("tests a row set to use the proxy directly when %s", async (_case, settings) => {
+    ;(parseJsonBody as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      ...VALID_BODY,
+      useProxy: true,
+    })
+    mockDbSettings(settings)
+    const { buildFetchOptions } = await import("@/lib/tracker-platforms")
+
+    const res = await POST(makeRequest(VALID_BODY))
+
+    expect(res.status).toBe(200)
+    expect(buildFetchOptions).toHaveBeenCalledWith(
+      expect.objectContaining({ proxyAgent: undefined })
+    )
+  })
+
+  // A tracker set to poll directly is tested directly, and no proxy password is
+  // decrypted for it.
+  it("tests directly, building no agent, when the body says useProxy false", async () => {
+    ;(parseJsonBody as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      ...VALID_BODY,
+      useProxy: false,
+    })
+    mockDbSettings({ proxyEnabled: true, proxyHost: "proxy.internal" })
+    const { buildFetchOptions } = await import("@/lib/tracker-platforms")
+
+    await POST(makeRequest(VALID_BODY))
+
+    expect(buildProxyAgentFromSettings).not.toHaveBeenCalled()
+    expect(buildFetchOptions).toHaveBeenCalledWith(
+      expect.objectContaining({ proxyAgent: undefined })
+    )
+  })
+
+  it("refuses a direct test too while DISABLE_OUTBOUND_REQUESTS is on", async () => {
+    vi.stubEnv("DISABLE_OUTBOUND_REQUESTS", "true")
+    try {
+      ;(parseJsonBody as ReturnType<typeof vi.fn>).mockResolvedValue({
+        ...VALID_BODY,
+        useProxy: false,
+      })
+      const { getAdapter } = await import("@/lib/tracker-platforms")
+
+      const res = await POST(makeRequest(VALID_BODY))
+
+      expect(res.status).toBe(503)
+      expect(parseJsonBody).not.toHaveBeenCalled()
+      expect(db.select).not.toHaveBeenCalled()
+      expect(getAdapter).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  // Only an explicit false skips the proxy, so a missing or malformed choice
+  // can't send a key around it.
+  it.each([
+    ["true", true],
+    ["absent", undefined],
+    ['the string "false"', "false"],
+    ["0", 0],
+    ["null", null],
+  ])("goes through the proxy agent when useProxy is %s", async (_case, useProxy) => {
+    const fakeAgent = { isFakeAgent: true }
+    ;(buildProxyAgentFromSettings as ReturnType<typeof vi.fn>).mockReturnValueOnce(fakeAgent)
+    ;(parseJsonBody as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ ...VALID_BODY, useProxy })
+    mockDbSettings({ proxyEnabled: true, proxyHost: "proxy.internal" })
+    const { buildFetchOptions } = await import("@/lib/tracker-platforms")
+
+    await POST(makeRequest(VALID_BODY))
+
+    expect(buildFetchOptions).toHaveBeenCalledWith(
+      expect.objectContaining({ proxyAgent: fakeAgent })
+    )
   })
 })

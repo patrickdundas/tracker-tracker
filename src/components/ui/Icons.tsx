@@ -6,13 +6,43 @@
 //            UserIcon, PlusIcon, ActivityIcon, ShareScoreIcon, ShieldIcon, StarIcon,
 //            LeechingIcon, SeedingIcon, TriangleWarningIcon, RatioIcon, GridIcon,
 //            ClockIcon, BoxIcon, ServerIcon, TagIcon, BookIcon, BugIcon, XIcon,
-//            TransitPapersIcon, SpinnerIcon, InfoIcon, QuestionIcon
+//            TransitPapersIcon, SpinnerIcon, InfoIcon, QuestionIcon, LockIcon, UnlockIcon,
+//            KeyIcon, FavoriteStarIcon, HeartIcon, InfinitySign
 
 import type { SVGProps } from "react"
 
 type IconProps = SVGProps<SVGSVGElement>
 
-// External link icon — used in TrackerOverviewGrid and tracker detail header
+// Infinity sign. The bundled fonts lack U+221E, so a text "∞" falls back to a
+// system font that sits off-centre next to the surrounding digits
+function InfinityIcon(props: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 24 12"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      aria-hidden="true"
+      {...props}
+    >
+      <path d="M6 1.5a4.5 4.5 0 1 0 0 9c2.5 0 4-2.25 6-4.5s3.5-4.5 6-4.5a4.5 4.5 0 1 1 0 9c-2.5 0-4-2.25-6-4.5S8.5 1.5 6 1.5Z" />
+    </svg>
+  )
+}
+
+// InfinityIcon sized to the surrounding text, for an infinite ratio. The hidden
+// text keeps it readable to screen readers
+function InfinitySign() {
+  return (
+    <>
+      <InfinityIcon className="inline-block h-[0.55em] w-[1.1em] align-middle" />
+      <span className="sr-only">∞</span>
+    </>
+  )
+}
+
+// External link icon. Used in TrackerOverviewGrid and tracker detail header
 // viewBox 0 0 24 24, box-with-arrow-out variant (active tracker cards)
 function ExternalLinkIcon(props: IconProps) {
   return (
@@ -33,7 +63,7 @@ function ExternalLinkIcon(props: IconProps) {
   )
 }
 
-// External link icon — 16x16 viewBox variant used in tracker detail page header
+// External link icon. 16x16 viewBox variant used in tracker detail page header
 function ExternalLinkSmallIcon(props: IconProps) {
   return (
     <svg
@@ -51,7 +81,7 @@ function ExternalLinkSmallIcon(props: IconProps) {
   )
 }
 
-// Chevron up — used in ChartCard collapse toggle (points up when expanded)
+// Chevron up. Used in ChartCard collapse toggle (points up when expanded)
 function ChevronUpIcon(props: IconProps) {
   return (
     <svg
@@ -69,7 +99,7 @@ function ChevronUpIcon(props: IconProps) {
   )
 }
 
-// Small chevron up — used in NumberInput increase button (10x6 viewBox)
+// Small chevron up. Used in NumberInput increase button (10x6 viewBox)
 function ChevronUpSmallIcon(props: IconProps) {
   return (
     <svg
@@ -87,7 +117,7 @@ function ChevronUpSmallIcon(props: IconProps) {
   )
 }
 
-// Small chevron down — used in NumberInput decrease button (10x6 viewBox)
+// Small chevron down. Used in NumberInput decrease button (10x6 viewBox)
 function ChevronDownSmallIcon(props: IconProps) {
   return (
     <svg
@@ -105,7 +135,7 @@ function ChevronDownSmallIcon(props: IconProps) {
   )
 }
 
-// Eye with slash — used in ChartCard hide button and Sidebar show-archived toggle
+// Eye with slash. Used in ChartCard hide button and Sidebar show-archived toggle
 function EyeOffIcon(props: IconProps) {
   return (
     <svg
@@ -125,7 +155,7 @@ function EyeOffIcon(props: IconProps) {
   )
 }
 
-// Eye — used in Sidebar show-archived toggle (visible state)
+// Eye. Used in Sidebar show-archived toggle (visible state)
 function EyeIcon(props: IconProps) {
   return (
     <svg
@@ -144,7 +174,7 @@ function EyeIcon(props: IconProps) {
   )
 }
 
-// Gear / settings — used in dashboard page header and tracker detail page header
+// Gear / settings. Used in dashboard page header and tracker detail page header
 function GearIcon(props: IconProps) {
   return (
     <svg
@@ -163,7 +193,7 @@ function GearIcon(props: IconProps) {
   )
 }
 
-// Hamburger menu — used in AuthShell mobile sidebar toggle (20x20 viewBox)
+// Hamburger menu. Used in AuthShell mobile sidebar toggle (20x20 viewBox)
 function HamburgerIcon(props: IconProps) {
   return (
     <svg
@@ -179,7 +209,7 @@ function HamburgerIcon(props: IconProps) {
   )
 }
 
-// Check / checkmark — used in Checkbox component and ErrorDisplay copy-success state
+// Check / checkmark. Used in Checkbox component and ErrorDisplay copy-success state
 function CheckIcon(props: IconProps) {
   return (
     <svg
@@ -197,7 +227,7 @@ function CheckIcon(props: IconProps) {
   )
 }
 
-// Large check — used in ErrorDisplay copy-success state (24x24 viewBox)
+// Large check. Used in ErrorDisplay copy-success state (24x24 viewBox)
 function CheckLargeIcon(props: IconProps) {
   return (
     <svg
@@ -215,7 +245,7 @@ function CheckLargeIcon(props: IconProps) {
   )
 }
 
-// Copy / clipboard — used in ErrorDisplay copy button
+// Copy / clipboard. Used in ErrorDisplay copy button
 function CopyIcon(props: IconProps) {
   return (
     <svg
@@ -234,7 +264,7 @@ function CopyIcon(props: IconProps) {
   )
 }
 
-// Upload arrow — used in Sidebar sparkline header and AGGREGATE_ICONS/STAT_ICONS
+// Upload arrow. Used in Sidebar sparkline header and AGGREGATE_ICONS/STAT_ICONS
 function UploadArrowIcon(props: IconProps) {
   return (
     <svg
@@ -253,7 +283,7 @@ function UploadArrowIcon(props: IconProps) {
   )
 }
 
-// Download arrow — used in Sidebar sparkline header and AGGREGATE_ICONS/STAT_ICONS
+// Download arrow. Used in Sidebar sparkline header and AGGREGATE_ICONS/STAT_ICONS
 function DownloadArrowIcon(props: IconProps) {
   return (
     <svg
@@ -272,7 +302,7 @@ function DownloadArrowIcon(props: IconProps) {
   )
 }
 
-// User / person — used as avatar fallback in tracker detail page
+// User / person. Used as avatar fallback in tracker detail page
 function UserIcon(props: IconProps) {
   return (
     <svg
@@ -291,7 +321,7 @@ function UserIcon(props: IconProps) {
   )
 }
 
-// Plus — used in TrackerOverviewGrid add-quicklink button
+// Plus. Used in TrackerOverviewGrid add-quicklink button
 function PlusIcon(props: IconProps) {
   return (
     <svg
@@ -310,7 +340,7 @@ function PlusIcon(props: IconProps) {
   )
 }
 
-// Activity / waveform — used in LogScaleToggle
+// Activity / waveform. Used in LogScaleToggle
 function ActivityIcon(props: IconProps) {
   return (
     <svg
@@ -328,7 +358,7 @@ function ActivityIcon(props: IconProps) {
   )
 }
 
-// Share score / network nodes — used in tracker detail GGn share score stat card
+// Share score / network nodes. Used in tracker detail GGn share score stat card
 function ShareScoreIcon(props: IconProps) {
   return (
     <svg
@@ -350,7 +380,7 @@ function ShareScoreIcon(props: IconProps) {
   )
 }
 
-// Shield — used as buffer icon in AGGREGATE_ICONS/STAT_ICONS
+// Shield. Used as buffer icon in AGGREGATE_ICONS/STAT_ICONS
 function ShieldIcon(props: IconProps) {
   return (
     <svg
@@ -368,7 +398,7 @@ function ShieldIcon(props: IconProps) {
   )
 }
 
-// Gem/diamond — used as seedbonus icon in AGGREGATE_ICONS/STAT_ICONS
+// Gem/diamond. Used as seedbonus icon in AGGREGATE_ICONS/STAT_ICONS
 function StarIcon(props: IconProps) {
   return (
     <svg
@@ -388,7 +418,7 @@ function StarIcon(props: IconProps) {
   )
 }
 
-// Leeching / download to box — used in AGGREGATE_ICONS/STAT_ICONS
+// Leeching / download to box. Used in AGGREGATE_ICONS/STAT_ICONS
 function LeechingIcon(props: IconProps) {
   return (
     <svg
@@ -408,7 +438,7 @@ function LeechingIcon(props: IconProps) {
   )
 }
 
-// Seeding icon (seedling/sprout) — used in AGGREGATE_ICONS/STAT_ICONS
+// Seeding icon (seedling/sprout). Used in AGGREGATE_ICONS/STAT_ICONS
 function SeedingIcon(props: IconProps) {
   return (
     <svg
@@ -429,7 +459,7 @@ function SeedingIcon(props: IconProps) {
   )
 }
 
-// Triangle warning / alert — used in STAT_ICONS hit-and-runs
+// Triangle warning / alert. Used in STAT_ICONS hit-and-runs
 function TriangleWarningIcon(props: IconProps) {
   return (
     <svg
@@ -449,7 +479,7 @@ function TriangleWarningIcon(props: IconProps) {
   )
 }
 
-// Required ratio icon (balance scale) — threshold concept
+// Required ratio icon (balance scale). Threshold concept
 function RequiredRatioIcon(props: IconProps) {
   return (
     <svg
@@ -471,7 +501,7 @@ function RequiredRatioIcon(props: IconProps) {
   )
 }
 
-// Ratio icon (vertical arrows) — used in AGGREGATE_ICONS/STAT_ICONS ratio
+// Ratio icon (vertical arrows). Used in AGGREGATE_ICONS/STAT_ICONS ratio
 function RatioIcon(props: IconProps) {
   return (
     <svg
@@ -491,7 +521,7 @@ function RatioIcon(props: IconProps) {
   )
 }
 
-// Grid / four squares — used in AGGREGATE_ICONS trackers
+// Grid / four squares. Used in AGGREGATE_ICONS trackers
 function GridIcon(props: IconProps) {
   return (
     <svg
@@ -512,7 +542,7 @@ function GridIcon(props: IconProps) {
   )
 }
 
-// Clock — used in TorrentsTab stale-torrent stat
+// Clock. Used in TorrentsTab stale-torrent stat
 function ClockIcon(props: IconProps) {
   return (
     <svg
@@ -531,7 +561,7 @@ function ClockIcon(props: IconProps) {
   )
 }
 
-// Box / cube — used in TorrentsTab size stat
+// Box / cube. Used in TorrentsTab size stat
 function BoxIcon(props: IconProps) {
   return (
     <svg
@@ -549,7 +579,7 @@ function BoxIcon(props: IconProps) {
   )
 }
 
-// Server rack — used in TorrentsTab NoDownloadClientState empty state
+// Server rack. Used in TorrentsTab NoDownloadClientState empty state
 function ServerIcon(props: IconProps) {
   return (
     <svg
@@ -570,7 +600,7 @@ function ServerIcon(props: IconProps) {
   )
 }
 
-// Tag — used in TorrentsTab NoTagState empty state
+// Tag. Used in TorrentsTab NoTagState empty state
 function TagIcon(props: IconProps) {
   return (
     <svg
@@ -589,7 +619,7 @@ function TagIcon(props: IconProps) {
   )
 }
 
-// Bug / debug icon — used in tracker detail debug button
+// Bug / debug icon. Used in tracker detail debug button
 function BugIcon(props: IconProps) {
   return (
     <svg
@@ -617,7 +647,7 @@ function BugIcon(props: IconProps) {
   )
 }
 
-// X / close icon — used in dialogs and dismissible panels
+// X / close icon. Used in dialogs and dismissible panels
 function XIcon(props: IconProps) {
   return (
     <svg
@@ -636,7 +666,7 @@ function XIcon(props: IconProps) {
   )
 }
 
-// Passport/document icon with seal — used for Transit Papers (Proof of Citizenship) reports
+// Passport/document icon with seal. Used for Transit Papers (Proof of Citizenship) reports
 function TransitPapersIcon(props: IconProps) {
   return (
     <svg
@@ -659,7 +689,7 @@ function TransitPapersIcon(props: IconProps) {
   )
 }
 
-// Pause — two vertical bars, used in tracker detail pause polling button
+// Pause. Two vertical bars, used in tracker detail pause polling button
 function PauseIcon(props: IconProps) {
   return (
     <svg
@@ -674,7 +704,7 @@ function PauseIcon(props: IconProps) {
   )
 }
 
-// Play — right-pointing triangle, used in tracker detail resume polling button
+// Play. Right-pointing triangle, used in tracker detail resume polling button
 function PlayIcon(props: IconProps) {
   return (
     <svg
@@ -738,7 +768,7 @@ function SpinnerIcon(props: IconProps) {
   )
 }
 
-// GitHub octocat logo — used in Sidebar footer
+// GitHub octocat logo. Used in Sidebar footer
 function GitHubIcon(props: IconProps) {
   return (
     <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" {...props}>
@@ -747,7 +777,17 @@ function GitHubIcon(props: IconProps) {
   )
 }
 
-// Open book — documentation links
+// Heart outline. GitHub Sponsors button
+// Source: primer/octicons heart-16.svg (MIT, Copyright (c) 2026 GitHub Inc.)
+function HeartIcon(props: IconProps) {
+  return (
+    <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" {...props}>
+      <path d="m8 14.25.345.666a.75.75 0 0 1-.69 0l-.008-.004-.018-.01a7.152 7.152 0 0 1-.31-.17 22.055 22.055 0 0 1-3.434-2.414C2.045 10.731 0 8.35 0 5.5 0 2.836 2.086 1 4.25 1 5.797 1 7.153 1.802 8 3.02 8.847 1.802 10.203 1 11.75 1 13.914 1 16 2.836 16 5.5c0 2.85-2.045 5.231-3.885 6.818a22.066 22.066 0 0 1-3.744 2.584l-.018.01-.006.003h-.002ZM4.25 2.5c-1.336 0-2.75 1.164-2.75 3 0 2.15 1.58 4.144 3.365 5.682A20.58 20.58 0 0 0 8 13.393a20.58 20.58 0 0 0 3.135-2.211C12.92 9.644 14.5 7.65 14.5 5.5c0-1.836-1.414-3-2.75-3-1.373 0-2.609.986-3.029 2.456a.749.749 0 0 1-1.442 0C6.859 3.486 5.623 2.5 4.25 2.5Z" />
+    </svg>
+  )
+}
+
+// Open book. Documentation links
 function BookIcon(props: IconProps) {
   return (
     <svg
@@ -766,7 +806,7 @@ function BookIcon(props: IconProps) {
   )
 }
 
-// Question circle — used in InfoTip question variant
+// Question circle. Used in InfoTip question variant
 function QuestionIcon(props: IconProps) {
   return (
     <svg
@@ -786,7 +826,7 @@ function QuestionIcon(props: IconProps) {
   )
 }
 
-// Info circle — used in InfoTip info variant, Notice component
+// Info circle. Used in InfoTip info variant, Notice component
 function InfoIcon(props: IconProps) {
   return (
     <svg
@@ -802,6 +842,84 @@ function InfoIcon(props: IconProps) {
       <circle cx="12" cy="12" r="10" />
       <line x1="12" y1="16" x2="12" y2="12" />
       <line x1="12" y1="8" x2="12.01" y2="8" />
+    </svg>
+  )
+}
+
+// Padlock, closed. Used in the Sidebar drag-and-drop lock toggle and the BackupsSection encrypted-backup marker
+function LockIcon(props: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.5}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      {...props}
+    >
+      <rect x="5" y="11" width="14" height="10" rx="2" />
+      <path d="M8 11V8a4 4 0 0 1 8 0v3" />
+      <line x1="12" y1="15" x2="12" y2="17" />
+    </svg>
+  )
+}
+
+// Padlock with the shackle swung open. Used in the Sidebar drag-and-drop lock toggle
+function UnlockIcon(props: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.5}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      {...props}
+    >
+      <rect x="5" y="11" width="14" height="10" rx="2" />
+      <path d="M8 11V8a4 4 0 0 1 7.75-1.4" />
+      <line x1="12" y1="15" x2="12" y2="17" />
+    </svg>
+  )
+}
+
+// A key (Lucide's key-round). Used for the tracker credentials button in
+// TrackerDetailHeader; the vault it replaced read as a missing-glyph box at 16 px
+function KeyIcon(props: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.5}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      {...props}
+    >
+      <path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z" />
+      <circle cx="16.5" cy="7.5" r=".5" fill="currentColor" />
+    </svg>
+  )
+}
+
+// Five-pointed star outline; fill="currentColor" fills it. Used in the Sidebar favorites filter, SortableTrackerItem favorite toggle and TrackerOverviewGrid favorites pill
+function FavoriteStarIcon(props: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.5}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      {...props}
+    >
+      <path d="M12 4L14.32 10.21L20.94 10.5L15.75 14.62L17.53 21L12 17.35L6.47 21L8.25 14.62L3.06 10.5L9.68 10.21Z" />
     </svg>
   )
 }
@@ -823,12 +941,17 @@ export {
   ExternalLinkSmallIcon,
   EyeIcon,
   EyeOffIcon,
+  FavoriteStarIcon,
   GearIcon,
   GitHubIcon,
   GridIcon,
   HamburgerIcon,
+  HeartIcon,
+  InfinitySign,
   InfoIcon,
+  KeyIcon,
   LeechingIcon,
+  LockIcon,
   PauseIcon,
   PlayIcon,
   PlusIcon,
@@ -846,6 +969,7 @@ export {
   TransitPapersIcon,
   TrashIcon,
   TriangleWarningIcon,
+  UnlockIcon,
   UploadArrowIcon,
   UserIcon,
   XIcon,

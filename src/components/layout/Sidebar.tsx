@@ -4,26 +4,44 @@
 
 import { closestCenter, DndContext } from "@dnd-kit/core"
 import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable"
-import { BookIcon, EyeIcon, EyeOffIcon, GitHubIcon } from "@icons"
+import {
+  BookIcon,
+  EyeIcon,
+  EyeOffIcon,
+  FavoriteStarIcon,
+  GitHubIcon,
+  LockIcon,
+  UnlockIcon,
+} from "@icons"
 import clsx from "clsx"
 import Image from "next/image"
 import { usePathname, useRouter } from "next/navigation"
-import { useMemo, useState } from "react"
+import { useState } from "react"
 import { AddTrackerDialog } from "@/components/AddTrackerDialog"
 import { ChangelogDialog } from "@/components/layout/ChangelogDialog"
 import { DownloadClientStatusWidget } from "@/components/layout/DownloadClientStatusWidget"
 import { SortableTrackerItem } from "@/components/layout/SortableTrackerItem"
 import { Button, ChevronToggle, PillTag, Select, Shimmer, Tooltip } from "@/components/ui"
+import { useHeldTrackerSlugs } from "@/hooks/useHeldTrackerSlugs"
 import { useSidebarPreferences } from "@/hooks/useSidebarPreferences"
 import { useTrackerList } from "@/hooks/useTrackerList"
 import { useUpdateCheck } from "@/hooks/useUpdateCheck"
 import { DOCS_URL } from "@/lib/constants"
+import type { StatMode } from "@/lib/formatters"
 
 interface SidebarProps {
   collapsed: boolean
   onToggle: () => void
   isMobile?: boolean
 }
+
+const STAT_MODE_OPTIONS: { value: StatMode; label: string }[] = [
+  { value: "ratio", label: "Ratio" },
+  { value: "seeding", label: "Seeding" },
+  { value: "uploaded", label: "Uploaded" },
+  { value: "downloaded", label: "Downloaded" },
+  { value: "buffer", label: "Buffer" },
+]
 
 function Sidebar({ collapsed, onToggle, isMobile = false }: SidebarProps) {
   const [showAddDialog, setShowAddDialog] = useState(false)
@@ -45,12 +63,25 @@ function Sidebar({ collapsed, onToggle, isMobile = false }: SidebarProps) {
     refresh,
   } = useTrackerList({
     sortMode: prefs.sortMode,
+    statMode: prefs.statMode,
     showFavoritesOnly: prefs.showFavoritesOnly,
     showArchived: prefs.showArchived,
     onSortModeChange: prefs.setSortMode,
   })
 
-  const existingBaseUrls = useMemo(() => trackers.map((t) => t.baseUrl), [trackers])
+  const heldSlugs = useHeldTrackerSlugs()
+
+  // Reordering a stat-sorted list is meaningless (the next render just
+  // re-sorts it by value), so drag is suppressed the same way `unlocked:
+  // false` suppresses it. No drag handle, no grab cursor, regardless of
+  // the lock toggle's own state.
+  const dragUnlocked = prefs.unlocked && prefs.sortMode !== "stat"
+  const lockDisabled = prefs.sortMode === "stat"
+  const lockLabel = lockDisabled
+    ? "Reordering is disabled while sorted by datapoint"
+    : dragUnlocked
+      ? "Lock order"
+      : "Unlock to reorder"
 
   function openChangelog() {
     setChangelogOpen(true)
@@ -94,7 +125,7 @@ function Sidebar({ collapsed, onToggle, isMobile = false }: SidebarProps) {
                 src="/img/trackerTracker_logo.svg"
                 alt="Tracker Tracker"
                 width={140}
-                height={40}
+                height={42}
                 className="shrink-0"
                 style={{ width: 140, height: "auto" }}
                 priority
@@ -135,13 +166,7 @@ function Sidebar({ collapsed, onToggle, isMobile = false }: SidebarProps) {
                     value={prefs.statMode}
                     onChange={prefs.setStatMode}
                     ariaLabel="Stat display mode"
-                    options={[
-                      { value: "ratio", label: "Ratio" },
-                      { value: "seeding", label: "Seeding" },
-                      { value: "uploaded", label: "Uploaded" },
-                      { value: "downloaded", label: "Downloaded" },
-                      { value: "buffer", label: "Buffer" },
-                    ]}
+                    options={STAT_MODE_OPTIONS}
                   />
 
                   <Select
@@ -152,6 +177,10 @@ function Sidebar({ collapsed, onToggle, isMobile = false }: SidebarProps) {
                       { value: "index", label: "Index" },
                       { value: "alpha", label: "A-Z" },
                       { value: "custom", label: "Custom" },
+                      {
+                        value: "stat",
+                        label: `By ${STAT_MODE_OPTIONS.find((o) => o.value === prefs.statMode)?.label ?? "Datapoint"}`,
+                      },
                     ]}
                   />
 
@@ -172,7 +201,13 @@ function Sidebar({ collapsed, onToggle, isMobile = false }: SidebarProps) {
                         prefs.showFavoritesOnly ? "Show all trackers" : "Show favorites only"
                       }
                     >
-                      <span>{prefs.showFavoritesOnly ? "★" : "☆"}</span>
+                      <span className="flex">
+                        <FavoriteStarIcon
+                          width="14"
+                          height="14"
+                          fill={prefs.showFavoritesOnly ? "currentColor" : "none"}
+                        />
+                      </span>
                     </Tooltip>
                   </button>
 
@@ -180,11 +215,18 @@ function Sidebar({ collapsed, onToggle, isMobile = false }: SidebarProps) {
                   <button
                     type="button"
                     onClick={() => prefs.setUnlocked((u) => !u)}
-                    className="text-tertiary hover:text-secondary transition-colors duration-150 cursor-pointer px-2 py-1.5 shrink-0 rounded-nm-sm"
-                    aria-label={prefs.unlocked ? "Lock order" : "Unlock to reorder"}
+                    disabled={lockDisabled}
+                    className="text-tertiary hover:text-secondary transition-colors duration-150 cursor-pointer px-2 py-1.5 shrink-0 rounded-nm-sm disabled:opacity-40 disabled:cursor-not-allowed"
+                    aria-label={lockLabel}
                   >
-                    <Tooltip content={prefs.unlocked ? "Lock order" : "Unlock to reorder"}>
-                      <span>{prefs.unlocked ? "🔓" : "🔒"}</span>
+                    <Tooltip content={lockLabel}>
+                      <span className="flex">
+                        {dragUnlocked ? (
+                          <UnlockIcon width="14" height="14" />
+                        ) : (
+                          <LockIcon width="14" height="14" />
+                        )}
+                      </span>
                     </Tooltip>
                   </button>
                 </div>
@@ -217,7 +259,7 @@ function Sidebar({ collapsed, onToggle, isMobile = false }: SidebarProps) {
                           key={tracker.id}
                           tracker={tracker}
                           isActive={isActive}
-                          unlocked={prefs.unlocked}
+                          unlocked={dragUnlocked}
                           statMode={prefs.statMode}
                           onToggleFavorite={toggleFavorite}
                         />
@@ -257,7 +299,7 @@ function Sidebar({ collapsed, onToggle, isMobile = false }: SidebarProps) {
           {/* Client status widget */}
           <DownloadClientStatusWidget />
 
-          {/* Bottom controls — pinned */}
+          {/* Bottom controls (pinned) */}
           <div className="px-3 py-4 border-t border-border shrink-0 flex flex-col gap-1">
             <div className="flex items-center gap-1">
               <button
@@ -343,7 +385,7 @@ function Sidebar({ collapsed, onToggle, isMobile = false }: SidebarProps) {
           refresh()
           router.push(`/trackers/${id}`)
         }}
-        existingBaseUrls={existingBaseUrls}
+        heldSlugs={heldSlugs}
       />
 
       <ChangelogDialog open={changelogOpen} onClose={() => setChangelogOpen(false)} />

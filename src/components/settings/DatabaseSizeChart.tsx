@@ -137,7 +137,7 @@ export function DatabaseSizeChart() {
         const res = await fetch("/api/settings/db-size")
         if (res.ok) setData(await res.json())
       } catch {
-        // Silently fail — chart is non-critical
+        // Silently fail. Chart is non-critical.
       } finally {
         setLoading(false)
       }
@@ -158,7 +158,7 @@ export function DatabaseSizeChart() {
     return (
       <p className="text-xs font-mono text-muted">
         {data?.history.length === 1
-          ? "Collecting size data — chart available tomorrow."
+          ? "Collecting size data. Chart available tomorrow."
           : "No size data recorded yet."}
       </p>
     )

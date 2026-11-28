@@ -16,6 +16,14 @@ vi.mock("@/lib/db", () => ({
   },
 }))
 
+vi.mock("@/lib/notifications/decrypt", () => ({
+  decryptNotificationConfig: vi.fn(() => ({ webhookUrl: "https://discord.com/api/webhooks/1/x" })),
+}))
+
+vi.mock("@/lib/notifications/deliver", () => ({
+  deliverDiscordWebhook: vi.fn(async () => ({ success: true, status: "delivered" })),
+}))
+
 // ─── Test helpers ─────────────────────────────────────────────────────────────
 
 function makeTarget(overrides: Partial<NotificationTargetRow> = {}): NotificationTargetRow {
@@ -174,11 +182,33 @@ describe("buildDiscordEmbed", () => {
   })
 })
 
-// ─── Part 1: detectEvents — new event types ───────────────────────────────────
+// ─── Part 1: detectEvents event types ────────────────────────────────────────
 
 describe("detectEvents new event types", () => {
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it("fires 'hit_and_run' on the single-step rise when no history is supplied", async () => {
+    const { detectEvents } = await import("@/lib/notifications/dispatch")
+    const ctx = makeContext({ previousHnrs: 0, currentHnrs: 1 })
+    expect(detectEvents(ctx, makeTarget({ notifyHitAndRun: true }))).toContain("hit_and_run")
+  })
+
+  it("holds 'hit_and_run' until the rise has lasted the default 6 polls", async () => {
+    const { detectEvents } = await import("@/lib/notifications/dispatch")
+    const target = makeTarget({ notifyHitAndRun: true, thresholds: null })
+    const early = makeContext({ previousHnrs: 0, currentHnrs: 1, recentHnrs: [1, 1, 1, 1, 1, 0] })
+    const done = makeContext({ previousHnrs: 1, currentHnrs: 1, recentHnrs: [1, 1, 1, 1, 1, 1, 0] })
+    expect(detectEvents(early, target)).not.toContain("hit_and_run")
+    expect(detectEvents(done, target)).toContain("hit_and_run")
+  })
+
+  it("honours thresholds.hnrSustainedPolls", async () => {
+    const { detectEvents } = await import("@/lib/notifications/dispatch")
+    const target = makeTarget({ notifyHitAndRun: true, thresholds: { hnrSustainedPolls: 2 } })
+    const ctx = makeContext({ previousHnrs: 1, currentHnrs: 1, recentHnrs: [1, 1, 0] })
+    expect(detectEvents(ctx, target)).toContain("hit_and_run")
   })
 
   it("fires 'warned' when warned transitions false → true", async () => {
@@ -197,7 +227,7 @@ describe("detectEvents new event types", () => {
 
   it("fires 'ratio_danger' when ratio crosses below minimumRatio", async () => {
     const { detectEvents } = await import("@/lib/notifications/dispatch")
-    // previousRatio was above minimum, currentRatio is below — this is a transition
+    // previousRatio was above minimum, currentRatio is below, this is a transition
     const ctx = makeContext({ previousRatio: 0.8, currentRatio: 0.5, minimumRatio: 0.6 })
     const target = makeTarget({ notifyRatioDanger: true })
     expect(detectEvents(ctx, target)).toContain("ratio_danger")
@@ -205,7 +235,7 @@ describe("detectEvents new event types", () => {
 
   it("does not fire 'ratio_danger' when already below minimum (sustained state)", async () => {
     const { detectEvents } = await import("@/lib/notifications/dispatch")
-    // Both previous and current are below minimum — sustained, not a transition
+    // Both previous and current are below minimum, sustained, not a transition
     const ctx = makeContext({ previousRatio: 0.4, currentRatio: 0.3, minimumRatio: 0.6 })
     const target = makeTarget({ notifyRatioDanger: true })
     expect(detectEvents(ctx, target)).not.toContain("ratio_danger")
@@ -241,7 +271,7 @@ describe("detectEvents new event types", () => {
 
   it("does not fire 'rank_change' when group is redacted", async () => {
     const { detectEvents } = await import("@/lib/notifications/dispatch")
-    // Redacted masks start with ▓ — checkRankChange returns null for these
+    // Redacted masks start with ▓, checkRankChange returns null for these
     const ctx = makeContext({ previousGroup: "Power User", currentGroup: "▓5" })
     const target = makeTarget({ notifyRankChange: true })
     expect(detectEvents(ctx, target)).not.toContain("rank_change")
@@ -251,7 +281,7 @@ describe("detectEvents new event types", () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date("2026-03-19T12:00:00"))
     const { detectEvents } = await import("@/lib/notifications/dispatch")
-    // Exactly 1 year after join date — within the ±3 day window
+    // Exactly 1 year after join date, within the ±3 day window
     const ctx = makeContext({ trackerJoinedAt: "2025-03-19" })
     const target = makeTarget({ notifyAnniversary: true })
     expect(detectEvents(ctx, target)).toContain("anniversary")
@@ -260,7 +290,7 @@ describe("detectEvents new event types", () => {
 
   it("does not fire 'anniversary' when joinedAt is outside milestone window", async () => {
     vi.useFakeTimers()
-    // 6 days after the 1-year anniversary — beyond the ±3 day window
+    // 6 days after the 1-year anniversary, beyond the ±3 day window
     vi.setSystemTime(new Date("2026-03-25T12:00:00"))
     const { detectEvents } = await import("@/lib/notifications/dispatch")
     const ctx = makeContext({ trackerJoinedAt: "2025-03-19" })
@@ -321,7 +351,7 @@ describe("detectEvents notify flag gating", () => {
   })
 })
 
-// ─── Part 3: buildDiscordEmbed — new event types ──────────────────────────────
+// ─── Part 3: buildDiscordEmbed event types ───────────────────────────────────
 
 describe("buildDiscordEmbed new event types", () => {
   it("produces correct embed for warned event", async () => {
@@ -415,7 +445,7 @@ describe("buildDiscordEmbed new event types", () => {
   })
 })
 
-// ─── Part 4: buildEventData — pure switch statement coverage ─────────────────
+// ─── Part 4: buildEventData, pure switch statement coverage ─────────────────
 //
 // buildEventData is the bridge between SnapshotContext fields and the data
 // object that payload.ts consumes. Each test targets a specific fallback branch
@@ -432,7 +462,7 @@ describe("buildEventData", () => {
   })
 
   it("tracker_down with a real error string passes it through unchanged", async () => {
-    // Catches: the ?? operator accidentally overriding truthy values.
+    // Catches: the fallback replacing a real error string.
     const { buildEventData } = await import("@/lib/notifications/dispatch")
     const ctx = makeContext({ trackerError: "Connection refused" })
     const data = buildEventData("tracker_down", ctx)
@@ -440,8 +470,7 @@ describe("buildEventData", () => {
   })
 
   it("buffer_milestone converts bigint to Number without precision loss for 10 GiB", async () => {
-    // Catches: BigInt coercion bugs. Number(10737418240n) must equal the integer
-    // 10737418240, not be truncated, NaN, or wrapped in an object.
+    // Catches: the buffer reaching payload.ts as a bigint instead of a plain number.
     const { buildEventData } = await import("@/lib/notifications/dispatch")
     const ctx = makeContext({ currentBufferBytes: 10737418240n })
     const data = buildEventData("buffer_milestone", ctx)
@@ -476,14 +505,14 @@ describe("buildEventData", () => {
   })
 
   it("rank_change maps currentGroup to newGroup field name in the output", async () => {
-    // Catches: field name typos (e.g. "currentGroup" vs "newGroup") that would
+    // Catches: field name typos ("currentGroup" vs "newGroup") that would
     // cause payload.ts to receive undefined and fall into the wrong description branch.
     const { buildEventData } = await import("@/lib/notifications/dispatch")
     const ctx = makeContext({ currentGroup: "Elite", previousGroup: "Power User" })
     const data = buildEventData("rank_change", ctx)
     expect(data).toHaveProperty("newGroup", "Elite")
     expect(data).toHaveProperty("previousGroup", "Power User")
-    // Confirm the field is NOT stored under the context's own name
+    // Confirm the field is not stored under the context's own name
     expect(data).not.toHaveProperty("currentGroup")
   })
 
@@ -497,7 +526,7 @@ describe("buildEventData", () => {
   })
 })
 
-// ─── Part 5: validateNotificationConfig — uncovered edge cases ────────────────
+// ─── Part 5: validateNotificationConfig edge cases ───────────────────────────
 
 describe("validateNotificationConfig edge cases", () => {
   it("rejects Discord config with empty string webhookUrl", async () => {
@@ -538,7 +567,7 @@ describe("validateNotificationConfig edge cases", () => {
 //
 // These test branches in buildDescription that only fire when the data object
 // is missing expected fields. The only way to reach them in production is when
-// buildEventData has a bug — so these tests pin the fallback contract.
+// buildEventData has a bug, so these tests pin the fallback contract.
 
 describe("buildDescription fallback branches", () => {
   it("rank_change with only newGroup (no previousGroup) uses the rank-only path", async () => {
@@ -555,7 +584,7 @@ describe("buildDescription fallback branches", () => {
     expect(embed.description).toContain("Elite")
     expect(embed.description).not.toContain("undefined")
     expect(embed.description).not.toContain("from")
-    // The generic fallback must NOT fire when newGroup is present
+    // The generic fallback must not fire when newGroup is present
     expect(embed.description).not.toBe("MyTracker rank has changed")
   })
 
@@ -594,7 +623,7 @@ describe("buildDescription fallback branches", () => {
   it("anniversary with undefined label falls back to membership anniversary text", async () => {
     // Catches: the `label ? ... : ...` ternary in buildDescription. When
     // buildEventData passes "Anniversary" (the fallback string from dispatch.ts),
-    // this branch should NOT fire — but it must work correctly when data arrives
+    // this branch should not fire, but it must work correctly when data arrives
     // without a label key at all.
     const { buildDiscordEmbed } = await import("@/lib/notifications/payload")
     const embed = buildDiscordEmbed({
@@ -606,5 +635,154 @@ describe("buildDescription fallback branches", () => {
     })
     expect(embed.description).toContain("membership anniversary")
     expect(embed.description).not.toContain("undefined")
+  })
+})
+
+// ─── tracker_down wording ────────────────────────────────────────────────────
+//
+// Every poll failure raises tracker_down, but only a connectivity failure
+// means the tracker is unreachable. A changed payload or a rejected key is a
+// tracker that answered, and the embed must not claim otherwise.
+
+describe("buildDiscordEmbed tracker_down wording", () => {
+  it("says unreachable for a connectivity failure", async () => {
+    const { buildDiscordEmbed } = await import("@/lib/notifications/payload")
+    const embed = buildDiscordEmbed({
+      eventType: "tracker_down",
+      trackerName: "LST",
+      includeTrackerName: true,
+      storeUsernames: false,
+      data: { error: "Connection refused" },
+    })
+    expect(embed.title).toBe("Tracker Unreachable")
+    expect(embed.description).toBe("LST is unreachable: Connection refused")
+  })
+
+  it("says poll failed when the tracker answered with something unusable", async () => {
+    const { buildDiscordEmbed } = await import("@/lib/notifications/payload")
+    const embed = buildDiscordEmbed({
+      eventType: "tracker_down",
+      trackerName: "LST",
+      includeTrackerName: true,
+      storeUsernames: false,
+      data: { error: "Tracker returned an unexpected response" },
+    })
+    expect(embed.title).toBe("Tracker Poll Failed")
+    expect(embed.description).toBe("LST poll failed: Tracker returned an unexpected response")
+  })
+
+  it("does not repeat the generic fallback after poll failed", async () => {
+    const { buildDiscordEmbed } = await import("@/lib/notifications/payload")
+    const embed = buildDiscordEmbed({
+      eventType: "tracker_down",
+      trackerName: "LST",
+      includeTrackerName: true,
+      storeUsernames: false,
+      data: { error: "Poll failed" },
+    })
+    expect(embed.title).toBe("Tracker Poll Failed")
+    expect(embed.description).toBe("LST poll failed")
+  })
+
+  it("keeps the anonymous source when the tracker name is withheld", async () => {
+    const { buildDiscordEmbed } = await import("@/lib/notifications/payload")
+    const embed = buildDiscordEmbed({
+      eventType: "tracker_down",
+      trackerName: "LST",
+      includeTrackerName: false,
+      storeUsernames: false,
+      data: { error: "Authentication failed" },
+    })
+    expect(embed.description).toBe("A tracker poll failed: Authentication failed")
+  })
+
+  // A tracker paused before the failure only notifies when a retry turns the
+  // pause hard, so trackerPausedAt marks that notification.
+  it.each([
+    [
+      "a retry that turned the pause hard",
+      "2026-11-01T02:30:00.000Z",
+      "Authentication failed",
+      "LST poll failed: Authentication failed. Polling stays paused until you resume it.",
+    ],
+    [
+      "a hardening retry with no detail",
+      "2026-11-01T02:30:00.000Z",
+      "Poll failed",
+      "LST poll failed. Polling stays paused until you resume it.",
+    ],
+    [
+      "a failure before any pause",
+      null,
+      "Authentication failed",
+      "LST poll failed: Authentication failed",
+    ],
+  ])("words %s", async (_, trackerPausedAt, trackerError, description) => {
+    const { buildEventData } = await import("@/lib/notifications/dispatch")
+    const { buildDiscordEmbed } = await import("@/lib/notifications/payload")
+    const ctx = makeContext({ trackerError, trackerPausedAt })
+    const embed = buildDiscordEmbed({
+      eventType: "tracker_down",
+      trackerName: "LST",
+      includeTrackerName: true,
+      storeUsernames: false,
+      data: buildEventData("tracker_down", ctx),
+    })
+    expect(embed.description).toBe(description)
+  })
+})
+
+// ─── tracker_down cooldown ───────────────────────────────────────────────────
+//
+// The first failure's tracker_down snoozes the event for 6 hours. The notice that
+// a retry turned the pause hard must still reach the user inside that window.
+
+describe("dispatchNotifications tracker_down cooldown", () => {
+  async function dispatchInsideSnooze(trackerPausedAt: string | null) {
+    const { db } = await import("@/lib/db")
+    const { deliverDiscordWebhook } = await import("@/lib/notifications/deliver")
+    const { dispatchNotifications } = await import("@/lib/notifications/dispatch")
+    vi.mocked(deliverDiscordWebhook).mockClear()
+    // The first failure's notice, snoozed for three more hours.
+    const snoozed = [
+      {
+        targetId: 1,
+        eventType: "tracker_down",
+        snoozedUntil: new Date(Date.now() + 3 * 3_600_000),
+      },
+    ]
+    vi.mocked(db.select).mockReturnValue({
+      from: () => ({ where: async () => snoozed }),
+    } as never)
+    const upsert = vi.fn().mockResolvedValue(undefined)
+    vi.mocked(db.insert).mockReturnValue({
+      values: () => ({ onConflictDoUpdate: upsert }),
+    } as never)
+    vi.mocked(db.update).mockReturnValue({
+      set: () => ({ where: vi.fn().mockResolvedValue(undefined) }),
+    } as never)
+
+    await dispatchNotifications(
+      makeContext({ trackerDown: true, trackerError: "Authentication failed", trackerPausedAt }),
+      Buffer.alloc(32),
+      [makeTarget({ notifyTrackerDown: true })]
+    )
+    return { deliveries: vi.mocked(deliverDiscordWebhook).mock.calls.length, upsert }
+  }
+
+  it("delivers the notice that a retry turned the pause hard, and snoozes it again", async () => {
+    const { deliveries, upsert } = await dispatchInsideSnooze("2026-11-01T02:30:00.000Z")
+
+    expect(deliveries).toBe(1)
+    expect(upsert).toHaveBeenCalledWith(
+      expect.objectContaining({ set: expect.objectContaining({ snoozedUntil: expect.any(Date) }) })
+    )
+  })
+
+  it("still holds back an ordinary tracker_down", async () => {
+    const { deliveries, upsert } = await dispatchInsideSnooze(null)
+
+    expect(deliveries).toBe(0)
+    expect(upsert).not.toHaveBeenCalled()
   })
 })

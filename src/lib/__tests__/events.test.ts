@@ -52,7 +52,7 @@ describe("parseLogLine", () => {
     const line = JSON.stringify({
       level: 50,
       time: 1711100000000,
-      msg: "Poll failed for tracker 3: ECONNREFUSED 10.0.0.5:443",
+      msg: "Failed to connect to 10.0.0.5: connect ECONNREFUSED 10.0.0.5:443",
     })
     const event = parseLogLine(line)
     expect(event).not.toBeNull()
@@ -267,7 +267,7 @@ describe("parseLogLine — warn/error title sanitization", () => {
     const line = JSON.stringify({
       level: 50,
       time: 1711100000000,
-      msg: "Poll failed: ECONNREFUSED 10.0.0.5:443",
+      msg: "Failed to connect to 10.0.0.5: connect ECONNREFUSED 10.0.0.5:443",
       trackerId: 3,
     })
     const event = parseLogLine(line)
@@ -284,6 +284,18 @@ describe("parseLogLine — warn/error title sanitization", () => {
     })
     const event = parseLogLine(line)
     expect(event?.title).toBe("Request timed out")
+  })
+
+  it("keeps a count or id containing 401 or 403 from reading as an auth failure", () => {
+    const titleOf = (msg: string) =>
+      parseLogLine(JSON.stringify({ level: 50, time: 1711100000000, msg }))?.title
+    // The deep poll logs the store refusal's own wording, grouped counts included
+    const refusal =
+      "Deep poll failed for client 2 (seedbox): This client has 140,401 torrents, more than the 100,000 Tracker Tracker tracks per client. Stats are paused and the last figures are kept."
+
+    expect(titleOf(refusal)).toBe(refusal)
+    expect(titleOf("Failed to resume tracker 403")).toBe("Failed to resume tracker 403")
+    expect(titleOf("Poll failed for tracker 401: Session expired")).toBe("Session expired")
   })
 
   it("does NOT sanitize info-level titles (IPs preserved, single-user)", () => {
@@ -406,7 +418,7 @@ describe("classifyLogEvent — priority ordering", () => {
 })
 
 // ---------------------------------------------------------------------------
-// classifyLogEvent — clients category
+// classifyLogEvent, clients category
 // ---------------------------------------------------------------------------
 
 describe("classifyLogEvent — clients category", () => {
@@ -498,7 +510,7 @@ describe("classifyLogEvent — clients category", () => {
 })
 
 // ---------------------------------------------------------------------------
-// sanitizeLogDetail — clientName in detail string
+// sanitizeLogDetail, clientName in detail string
 // ---------------------------------------------------------------------------
 
 describe("sanitizeLogDetail — clientName", () => {
@@ -550,7 +562,7 @@ describe("sanitizeLogDetail — clientName", () => {
 })
 
 // ---------------------------------------------------------------------------
-// classifyLogEvent — uncategorized errors fall to settings (no errors category)
+// classifyLogEvent, uncategorized errors fall to settings (no errors category)
 // ---------------------------------------------------------------------------
 
 describe("classifyLogEvent — no errors category: uncategorized errors fall to settings", () => {
@@ -596,7 +608,7 @@ function makePollEvent(id: string, timestamp: string, trackerName: string): Syst
     category: "polls",
     level: "info",
     title: "Poll succeeded",
-    detail: `${trackerName} — ↑ 1.0 GiB — ↓ 0.5 GiB — 2.00x`,
+    detail: `${trackerName} · ↑ 1.0 GiB · ↓ 0.5 GiB · 2.00x`,
     trackerId: 1,
     trackerName,
     source: "db",

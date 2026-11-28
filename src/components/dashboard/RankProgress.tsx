@@ -1,6 +1,7 @@
 // src/components/dashboard/RankProgress.tsx
 "use client"
 
+import clsx from "clsx"
 import { useState } from "react"
 import { CHART_THEME } from "@/components/charts/lib/theme"
 import { RedactedText } from "@/components/ui/RedactedText"
@@ -8,6 +9,7 @@ import { SectionToggle } from "@/components/ui/SectionToggle"
 import type { TrackerUserClass } from "@/data/tracker-registry"
 import { hexToRgba } from "@/lib/color-utils"
 import { isRedacted } from "@/lib/privacy"
+import { findClassIndex, ladderPosition, OUTSIDE_LADDER_NOTE } from "@/lib/rank-ladder"
 import { checkAnniversaryMilestone } from "@/lib/tracker-events"
 import type { Snapshot } from "@/types/api"
 
@@ -50,7 +52,8 @@ interface RankProgressProps {
 
 // ── Helpers ──
 
-function extractRankHistory(snapshots: Snapshot[]): RankChange[] {
+/** @internal Used by tests. */
+export function extractRankHistory(snapshots: Snapshot[]): RankChange[] {
   const changes: RankChange[] = []
   for (let i = 1; i < snapshots.length; i++) {
     const prev = snapshots[i - 1]
@@ -72,26 +75,30 @@ function classifyDirection(
   to: string,
   userClasses: TrackerUserClass[]
 ): "promotion" | "demotion" | "unknown" {
-  if (userClasses.length === 0) return "unknown"
-  const fromIdx = userClasses.findIndex((uc) => uc.name.toLowerCase() === from.toLowerCase())
-  const toIdx = userClasses.findIndex((uc) => uc.name.toLowerCase() === to.toLowerCase())
-  if (fromIdx === -1 || toIdx === -1) return "unknown"
-  return toIdx > fromIdx ? "promotion" : "demotion"
+  // An above class is granted or bought rather than earned, so a move into or
+  // out of one is neither a promotion nor a demotion.
+  const isAbove = (name: string) =>
+    userClasses[findClassIndex(userClasses, name)]?.outsideLadder === "above"
+  if (isAbove(from) || isAbove(to)) return "unknown"
+  const fromPos = ladderPosition(userClasses, from)
+  const toPos = ladderPosition(userClasses, to)
+  if (fromPos === null || toPos === null || fromPos === toPos) return "unknown"
+  return toPos > fromPos ? "promotion" : "demotion"
 }
 
 function RankProgressBar({ userClasses, currentRank, accentColor }: RankProgressBarProps) {
   if (userClasses.length === 0 || !currentRank || isRedacted(currentRank)) return null
 
-  const currentIndex = userClasses.findIndex(
-    (uc) => uc.name.toLowerCase() === currentRank.toLowerCase()
-  )
+  const currentIndex = findClassIndex(userClasses, currentRank)
+  const currentPos = ladderPosition(userClasses, currentRank)
 
   return (
     <div className="flex items-center gap-1 w-full overflow-x-auto p-3 -m-3 styled-scrollbar">
       {userClasses.map((uc, i) => {
-        const isPast = currentIndex >= 0 && i < currentIndex
         const isCurrent = i === currentIndex
-        const isFuture = currentIndex >= 0 && i > currentIndex
+        const pos = uc.outsideLadder ? null : ladderPosition(userClasses, uc.name)
+        const isPast = pos !== null && currentPos !== null && pos < currentPos
+        const isFuture = pos !== null && currentPos !== null && pos > currentPos
 
         return (
           <div key={uc.name} className="flex items-center gap-1 shrink-0">
@@ -105,13 +112,20 @@ function RankProgressBar({ userClasses, currentRank, accentColor }: RankProgress
               />
             )}
             <div
-              className="px-3 py-1.5 text-xs font-mono transition-all duration-150 shrink-0 rounded-nm-pill"
+              // The full list stays visible here, unlike the dashboard stacks,
+              // so a class that is not a rung has to look different from one that is.
+              className={clsx(
+                "px-3 py-1.5 text-xs font-mono transition-all duration-150 shrink-0 rounded-nm-pill",
+                uc.outsideLadder && "opacity-60"
+              )}
+              title={uc.outsideLadder ? OUTSIDE_LADDER_NOTE[uc.outsideLadder] : undefined}
               style={{
                 ...(isCurrent
                   ? {
                       backgroundColor: hexToRgba(accentColor, 0.15),
                       color: accentColor,
                       fontWeight: 600,
+                      boxShadow: `0 0 12px ${hexToRgba(accentColor, 0.2)}`,
                     }
                   : isPast
                     ? {
@@ -124,7 +138,9 @@ function RankProgressBar({ userClasses, currentRank, accentColor }: RankProgress
                           color: CHART_THEME.borderMid,
                           border: `1px dashed ${CHART_THEME.borderEmphasis}`,
                         }
-                      : { color: CHART_THEME.borderMid }),
+                      : uc.outsideLadder
+                        ? { color: CHART_THEME.textSecondary }
+                        : { color: CHART_THEME.borderMid }),
               }}
             >
               {uc.name}
@@ -149,6 +165,7 @@ function RankTimeline({ events, accentColor }: RankTimelineProps) {
                 className="w-2.5 h-2.5 rounded-full shrink-0"
                 style={{
                   backgroundColor: accentColor,
+                  boxShadow: `0 0 8px ${hexToRgba(accentColor, 0.4)}`,
                 }}
               />
               <span className="text-3xs font-mono whitespace-nowrap" style={{ color: accentColor }}>
@@ -251,4 +268,4 @@ function RankProgress({
 }
 
 export type { RankChange, RankProgressProps, TimelineEvent }
-export { extractRankHistory, RankProgress }
+export { RankProgress }

@@ -2,26 +2,34 @@
 //
 // Functions: formatBytesFromString, bytesToGiB, formatBytesNum,
 // formatRatio, formatAccountAge, formatJoinedDate, formatStatValue,
-// formatDuration, formatTimeAgo, splitValueUnit,
+// formatDuration, formatUnitCount, formatSpanInWords, formatTimeAgo, splitValueUnit,
 // localDateStr, formatSpeed,
-// formatRatioDisplay, formatCount, formatPercent, formatDateTime
+// formatRatioDisplay, formatCount, formatPercent, formatSignedChange,
+// formatDateTime
 
+import type { TrendDirection } from "@/components/ui/StatCard"
 import type { TrackerLatestStats } from "@/types/api"
 
 /**
- * Formats a bigint byte string (from API) to human-readable GiB/TiB.
- * Returns "—" for null/undefined/empty values.
+ * Formats a bigint byte string (from API) to human-readable B, KiB, MiB, GiB
+ * or TiB, on formatBytesNum's steps. Returns "—" for null/undefined/empty values.
+ *
+ * Scales on the magnitude and re-attaches the sign, the way formatBytesNum
+ * does: buffer is signed, and a negative never passes a `>= 1` check.
  */
 export function formatBytesFromString(bytesStr: string | null | undefined): string {
   if (!bytesStr) return "—"
   try {
     const bytes = Number(BigInt(bytesStr))
-    const tib = bytes / 1024 ** 4
-    if (tib >= 1) return `${tib.toFixed(2)} TiB`
-    const gib = bytes / 1024 ** 3
-    if (gib >= 1) return `${gib.toFixed(2)} GiB`
-    const mib = bytes / 1024 ** 2
-    return `${Math.round(mib)} MiB`
+    const sign = bytes < 0 ? "-" : ""
+    const abs = Math.abs(bytes)
+    const tib = abs / 1024 ** 4
+    if (tib >= 1) return `${sign}${tib.toFixed(2)} TiB`
+    const gib = abs / 1024 ** 3
+    if (gib >= 1) return `${sign}${gib.toFixed(2)} GiB`
+    if (abs >= 1024 ** 2) return `${sign}${Math.round(abs / 1024 ** 2)} MiB`
+    if (abs >= 1024) return `${sign}${Math.round(abs / 1024)} KiB`
+    return `${sign}${abs} B`
   } catch {
     return "—"
   }
@@ -60,14 +68,21 @@ export function formatBytesNum(bytes: number, binary = true): string {
   return `${sign}${val.toFixed(val >= 100 ? 0 : val >= 10 ? 1 : 2)} ${units[i]}`
 }
 
+// Built once, since toLocaleString with options builds a formatter per call.
+const RATIO_FORMAT = new Intl.NumberFormat("en-US", {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+})
+
 /**
- * Formats a ratio number to 2 decimal places.
+ * Formats a ratio to 2 decimal places, grouped like formatCount.
  * Returns "—" for null/undefined.
  */
 export function formatRatio(ratio: number | null | undefined, suffix = ""): string {
   if (ratio === null || ratio === undefined) return "—"
   if (!Number.isFinite(ratio)) return `∞${suffix}`
-  return `${ratio.toFixed(2)}${suffix}`
+  // Intl prints an exact -0 as "-0.00", so it becomes 0 first.
+  return `${RATIO_FORMAT.format(ratio === 0 ? 0 : ratio)}${suffix}`
 }
 
 /**
@@ -77,10 +92,13 @@ export function formatRatio(ratio: number | null | undefined, suffix = ""): stri
  */
 export function formatAccountAge(joinedAt: string | null): string | null {
   if (!joinedAt) return null
-  const joined = new Date(joinedAt)
-  const now = new Date()
-  const diffMs = now.getTime() - joined.getTime()
-  const days = Math.floor(diffMs / (1000 * 60 * 60 * 24))
+  // Whole calendar days between local midnights, read the way formatJoinedDate
+  // reads the date. A bare date parsed as UTC midnight is still in the future
+  // east of UTC, which made the join day read as -1 days.
+  const joined = new Date(`${joinedAt}T00:00:00`)
+  const today = new Date()
+  today.setHours(0, 0, 0, 0)
+  const days = Math.max(0, Math.round((today.getTime() - joined.getTime()) / 86_400_000))
   if (days < 30) return `${days} day${days !== 1 ? "s" : ""}`
   const months = Math.floor(days / 30)
   if (months < 12) {
@@ -115,7 +133,11 @@ export function formatStatValue(stats: TrackerLatestStats | null, mode: StatMode
 
   switch (mode) {
     case "ratio":
-      return formatRatioDisplay(stats.ratio)
+      // `ratio` is null both when unmeasured and when the account has an
+      // infinite ratio; only the flag distinguishes them. formatRatio already
+      // renders a non-finite value as "∞", so hand it Infinity rather than
+      // showing the same "—" an account with no data gets.
+      return formatRatioDisplay(stats.ratioIsInfinite ? Number.POSITIVE_INFINITY : stats.ratio)
     case "seeding":
       return stats.seedingCount !== null && stats.seedingCount !== undefined
         ? `${formatCount(stats.seedingCount)} seeding`
@@ -143,6 +165,27 @@ export function formatDuration(seconds: number): string {
   if (seconds < 3600) return `${Math.floor(seconds / 60)}m`
   if (seconds < 86400) return `${(seconds / 3600).toFixed(1)}h`
   return `${(seconds / 86400).toFixed(1)}d`
+}
+
+/** A count and its unit, singular for exactly one: "1 day", "3 days". */
+export function formatUnitCount(n: number, word: string): string {
+  return `${n} ${word}${n === 1 ? "" : "s"}`
+}
+
+/**
+ * Formats a span of time in words, to the hour: "45 minutes", "3 hours",
+ * "2 days, 5 hours". Days are left out under one day, minutes from one hour on.
+ */
+export function formatSpanInWords(ms: number): string {
+  if (!Number.isFinite(ms)) return "—"
+  const minutes = Math.floor(Math.abs(ms) / 60_000)
+  if (minutes < 1) return "less than a minute"
+  if (minutes < 60) return formatUnitCount(minutes, "minute")
+  const days = Math.floor(minutes / 1440)
+  const hours = Math.floor((minutes % 1440) / 60)
+  if (days === 0) return formatUnitCount(hours, "hour")
+  const dayPart = formatUnitCount(days, "day")
+  return hours === 0 ? dayPart : `${dayPart}, ${formatUnitCount(hours, "hour")}`
 }
 
 /**
@@ -177,6 +220,27 @@ export function localDateStr(date?: Date | number): string {
   return d.toLocaleDateString("en-CA")
 }
 
+/** A date with no time part, which `new Date()` reads as UTC rather than local. */
+const DATE_ONLY = /^(\d{4}-\d{2}-\d{2})$/
+
+/**
+ * Normalizes the date strings adapters return, which arrive in at least five
+ * shapes because TrackerStats puts no format contract on them.
+ *
+ * A bare YYYY-MM-DD is already the calendar date the tracker meant, so it is
+ * returned untouched. Passing it through `new Date()` would not be harmless:
+ * ECMA-262 reads a date-only form as UTC midnight, and rendering that back in
+ * any negative-offset zone yields the previous day. Shapes that carry a time
+ * do have an instant to convert, so those still go through localDateStr.
+ */
+export function trackerDateStr(value: string): string | undefined {
+  const bare = value.trim().match(DATE_ONLY)
+  if (bare) return bare[1]
+
+  const parsed = new Date(value)
+  return Number.isNaN(parsed.getTime()) ? undefined : localDateStr(parsed)
+}
+
 export function formatSpeed(bytesPerSec: number): string {
   if (!bytesPerSec || bytesPerSec <= 0) return "0 B/s"
   return `${formatBytesNum(bytesPerSec)}/s`
@@ -193,10 +257,59 @@ export function formatCount(n: number | null | undefined): string {
   return n.toLocaleString("en-US")
 }
 
-/** Formats a percentage value with configurable decimal places. */
-export function formatPercent(value: number, decimals = 1): string {
+/**
+ * Formats an integer as an English ordinal. The teens take "th" whatever their
+ * last digit is, which is why the suffix cannot be read off that digit alone.
+ */
+export function formatOrdinal(n: number | null | undefined): string {
+  if (n === null || n === undefined || !Number.isFinite(n)) return "—"
+  const abs = Math.abs(n)
+  const lastTwo = abs % 100
+  const last = abs % 10
+  const suffix =
+    lastTwo >= 11 && lastTwo <= 13
+      ? "th"
+      : last === 1
+        ? "st"
+        : last === 2
+          ? "nd"
+          : last === 3
+            ? "rd"
+            : "th"
+  return `${n.toLocaleString("en-US")}${suffix}`
+}
+
+/**
+ * Formats a percentage value, one decimal by default. The sign comes from the
+ * rounded value, so -0.04 reads "0.0%", and signed mode never prints "+0.0%".
+ */
+export function formatPercent(
+  value: number,
+  { decimals = 1, signed = false }: { decimals?: number; signed?: boolean } = {}
+): string {
   if (!Number.isFinite(value)) return "—"
-  return `${value.toFixed(decimals)}%`
+  const digits = Math.abs(value).toFixed(decimals)
+  if (Number(digits) === 0) return `${digits}%`
+  const sign = value < 0 ? "-" : signed ? "+" : ""
+  return `${sign}${digits}%`
+}
+
+const CHANGE_SIGN: Record<TrendDirection, string> = { up: "+", down: "-", flat: "" }
+
+/**
+ * Formats a change with its sign, taking the sign and direction from the value
+ * rounded to `decimals`, so a change that displays as zero reads "0.0" and not
+ * "+0.0" or "-0.0". `format` receives the unsigned magnitude and must round to
+ * the same `decimals`, or a zero can still print with a sign.
+ */
+export function formatSignedChange(
+  value: number,
+  decimals: number,
+  format: (magnitude: number) => string = (v) => v.toFixed(decimals)
+): { text: string; direction: TrendDirection } {
+  const magnitude = Number(Math.abs(value).toFixed(decimals))
+  const direction = magnitude === 0 ? "flat" : value > 0 ? "up" : "down"
+  return { text: CHANGE_SIGN[direction] + format(magnitude), direction }
 }
 
 /** Formats a Date, ISO string, or timestamp as a locale-pinned datetime string. */

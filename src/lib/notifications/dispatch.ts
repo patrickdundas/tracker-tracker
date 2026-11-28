@@ -1,7 +1,7 @@
 // src/lib/notifications/dispatch.ts
 
 import { eq } from "drizzle-orm"
-import { MAM_BONUS_CAP } from "@/lib/adapters/constants"
+import { MAM_BONUS_CAP } from "@/data/platform-types"
 import { db } from "@/lib/db"
 import type { NotificationTargetRow } from "@/lib/db/schema"
 import { notificationDeliveryState, notificationTargets } from "@/lib/db/schema"
@@ -12,6 +12,7 @@ import {
   VIP_EXPIRING_DAYS_DEFAULT,
 } from "@/lib/limits"
 import { log } from "@/lib/logger"
+import { isOutboundDisabled } from "@/lib/network"
 import { decryptNotificationConfig } from "@/lib/notifications/decrypt"
 import { deliverDiscordWebhook } from "@/lib/notifications/deliver"
 import { buildDiscordEmbed } from "@/lib/notifications/payload"
@@ -46,6 +47,13 @@ export async function dispatchNotifications(
   encryptionKey: Buffer,
   enabledTargets?: NotificationTargetRow[]
 ): Promise<void> {
+  // Before the targets query, so no cooldown or delivery row is written either.
+  if (isOutboundDisabled()) {
+    log.debug(
+      `dispatchNotifications: skipped for tracker ${ctx.trackerId}, outbound requests are off`
+    )
+    return
+  }
   // Use pre-fetched targets if provided, otherwise query (backward-compat)
   let targets: NotificationTargetRow[]
   if (enabledTargets) {
@@ -134,7 +142,9 @@ export async function dispatchNotifications(
         try {
           // Cooldown check. In-memory lookup from batched query
           const snoozedUntil = cooldownMap.get(`${target.id}:${event}`)
-          if (snoozedUntil && now < snoozedUntil) continue
+          // A paused tracker's tracker_down is the retry that turned the pause hard, never snoozed.
+          const hardened = event === "tracker_down" && ctx.trackerPausedAt !== null
+          if (snoozedUntil && now < snoozedUntil && !hardened) continue
 
           const embed = buildDiscordEmbed({
             eventType: event,
@@ -156,7 +166,6 @@ export async function dispatchNotifications(
             finalError = result.error ?? null
           }
 
-          // Record cooldown only if delivered successfully
           if (result.success) {
             try {
               const snoozedUntilDate = new Date(now.getTime() + EVENT_SNOOZE_MS[event])
@@ -215,6 +224,7 @@ export async function dispatchNotifications(
   }
 }
 
+/** @internal Used by tests. */
 export function detectEvents(
   ctx: SnapshotContext,
   target: NotificationTargetRow
@@ -233,9 +243,6 @@ export function detectEvents(
     events.push("ratio_drop")
   }
 
-  // Prefer the debounced check when the caller supplied poll history — it suppresses the
-  // transient 0->1->0 blips that live "currently unsatisfied" counters emit (see
-  // checkHnrSustained). Callers without history keep the original single-step behaviour.
   if (target.notifyHitAndRun) {
     const hnrFired =
       ctx.recentHnrs && ctx.recentHnrs.length > 0
@@ -342,6 +349,7 @@ export function detectEvents(
   return events
 }
 
+/** @internal Used by tests. */
 export function buildEventData(
   event: NotificationEventType,
   ctx: SnapshotContext,
@@ -354,7 +362,7 @@ export function buildEventData(
     case "hit_and_run":
       return { previousHnrs: ctx.previousHnrs, currentHnrs: ctx.currentHnrs }
     case "tracker_down":
-      return { error: ctx.trackerError ?? "Unknown error" }
+      return { error: ctx.trackerError ?? "Unknown error", paused: ctx.trackerPausedAt !== null }
     case "buffer_milestone":
       return { bufferBytes: Number(ctx.currentBufferBytes ?? 0n) }
     case "warned":

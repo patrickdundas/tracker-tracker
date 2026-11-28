@@ -82,7 +82,7 @@ function QbitmanageSettings({ initialEnabled, initialTags }: QbitmanageSettingsP
       setSaved(true)
       setTimeout(() => setSaved(false), 3000)
     } catch (err) {
-      setSaveError(err instanceof Error ? err.message : "Network error — could not save settings")
+      setSaveError(err instanceof Error ? err.message : "Network error. Could not save settings")
     } finally {
       setSaving(false)
     }
@@ -96,8 +96,6 @@ function QbitmanageSettings({ initialEnabled, initialTags }: QbitmanageSettingsP
       docs={DOCS.QBITMANAGE}
       cardClassName="flex flex-col gap-4"
     >
-      <Subtext>Categorize torrents by status tags written by qbitmanage.</Subtext>
-
       <Toggle
         label="Enable qbitmanage Tag Tracking"
         checked={enabled}

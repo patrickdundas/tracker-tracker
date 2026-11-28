@@ -11,19 +11,16 @@ import { SectionToggle } from "@/components/ui/SectionToggle"
 import { Tooltip } from "@/components/ui/Tooltip"
 import type { TrackerRegistryEntry } from "@/data/tracker-registry"
 import { hexToRgba } from "@/lib/color-utils"
-import { formatCount, formatRatio } from "@/lib/formatters"
+import { formatCount, formatRatio, formatUnitCount } from "@/lib/formatters"
 import type { TrackerLatestStats } from "@/types/api"
 
+// Whole days when the hours divide evenly, as the registry writes most rules.
+function hoursOrDays(hours: number): string {
+  return hours % 24 === 0 ? formatUnitCount(hours / 24, "day") : formatUnitCount(hours, "hour")
+}
+
 const Markdown = dynamic(
-  () =>
-    Promise.all([import("react-markdown"), import("remark-gfm")]).then(
-      ([{ default: ReactMarkdown }, { default: remarkGfm }]) => {
-        function GfmMarkdown(props: { children: string; className?: string }) {
-          return <ReactMarkdown remarkPlugins={[remarkGfm]} {...props} />
-        }
-        return GfmMarkdown
-      }
-    ),
+  () => import("@/components/tracker-detail/GfmMarkdown").then((m) => m.GfmMarkdown),
   { ssr: false }
 )
 
@@ -71,9 +68,7 @@ export function TrackerInfoTab({ registryEntry, stats, accentColor: tc }: Tracke
                 label: "Seed Time",
                 value:
                   registryEntry.rules.seedTimeHours > 0
-                    ? registryEntry.rules.seedTimeHours % 24 === 0
-                      ? `${registryEntry.rules.seedTimeHours / 24} days`
-                      : `${registryEntry.rules.seedTimeHours} hours`
+                    ? hoursOrDays(registryEntry.rules.seedTimeHours)
                     : "None",
                 tip: "The minimum amount of time you must seed each torrent after downloading it.",
               },
@@ -81,22 +76,20 @@ export function TrackerInfoTab({ registryEntry, stats, accentColor: tc }: Tracke
                 label: "Fulfillment Period",
                 value:
                   registryEntry.rules.fulfillmentPeriodHours != null
-                    ? registryEntry.rules.fulfillmentPeriodHours % 24 === 0
-                      ? `${registryEntry.rules.fulfillmentPeriodHours / 24} days`
-                      : `${registryEntry.rules.fulfillmentPeriodHours} hours`
+                    ? hoursOrDays(registryEntry.rules.fulfillmentPeriodHours)
                     : null,
                 tip: "The total window you have to complete the required seed time. Seeding doesn't have to be continuous, but must be met within this period.",
               },
               {
                 label: "Login Interval",
-                value: `${registryEntry.rules.loginIntervalDays} days`,
+                value: formatUnitCount(registryEntry.rules.loginIntervalDays, "day"),
                 tip: "How long you can go without logging in before your account is parked, pruned, or disabled.",
               },
               {
                 label: "H&R Ban Limit",
                 value:
                   registryEntry.rules.hnrBanLimit != null
-                    ? `${registryEntry.rules.hnrBanLimit} warnings`
+                    ? formatUnitCount(registryEntry.rules.hnrBanLimit, "warning")
                     : null,
                 tip: "The number of Hit & Run violations allowed before your account is banned or download privileges are revoked.",
               },
@@ -192,12 +185,12 @@ export function TrackerInfoTab({ registryEntry, stats, accentColor: tc }: Tracke
                 <div
                   key={uc.name}
                   className={clsx(
-                    "flex items-start justify-between px-6 py-3.5",
+                    "flex items-center justify-between px-6 py-3.5",
                     i > 0 ? "border-t border-border" : ""
                   )}
                   style={isCurrent ? { backgroundColor: hexToRgba(tc, 0.08) } : undefined}
                 >
-                  <div className="flex items-center gap-3 pt-0.5">
+                  <div className="flex items-center gap-3">
                     <span
                       className={clsx(
                         "text-sm font-mono min-w-35",

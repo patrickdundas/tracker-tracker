@@ -3,17 +3,19 @@
 // Tests for the Poll Failure Circuit Breaker feature:
 //
 // Functions covered:
-//   pollTracker           — success resets state; failures increment atomically via SQL expression; threshold triggers pause
-//   pollAllTrackers       — skips trackers with pausedAt set; polls overdue non-paused trackers
-//   POST /api/trackers/[id]/resume — clears pausedAt + lastError + lastErrorAt; resets consecutiveFailures to 0; idempotent 200 when not paused; 404 when not found
-//   post-resume behavior — clean slate after resume; full threshold required to re-pause
+//   pollTracker:                    success resets state; failures increment atomically via SQL expression; threshold triggers pause
+//   pollAllTrackers:                skips trackers with pausedAt set; polls overdue non-paused trackers;
+//                                   retries a pause left by an unreachable tracker on a doubling wait
+//   POST /api/trackers/[id]/resume: clears pausedAt + lastError + lastErrorAt; resets consecutiveFailures to 0; idempotent 200 when not paused; 404 when not found; 400 for an unlinked row
+//   post-resume behavior:           clean slate after resume; full threshold required to re-pause
 
 import { SQL } from "drizzle-orm"
+import { PgDialect } from "drizzle-orm/pg-core"
 import { NextResponse } from "next/server"
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 // ---------------------------------------------------------------------------
-// Module mocks — establish before any imports that resolve these modules
+// Module mocks
 // ---------------------------------------------------------------------------
 
 vi.mock("@/lib/db", () => ({
@@ -26,7 +28,7 @@ vi.mock("@/lib/db", () => ({
   },
 }))
 
-vi.mock("@/lib/adapters", () => ({
+vi.mock("@/lib/tracker-platforms", () => ({
   getAdapter: vi.fn(),
   buildFetchOptions: vi.fn().mockReturnValue({}),
 }))
@@ -45,9 +47,14 @@ vi.mock("@/lib/tunnel", () => ({
   VALID_PROXY_TYPES: new Set(["socks5", "http", "https"]),
 }))
 
-vi.mock("@/lib/error-utils", () => ({
-  sanitizeNetworkError: vi.fn((msg: string) => msg),
-}))
+vi.mock("@/lib/error-utils", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/error-utils")>()
+  return {
+    isUnreachableMessage: actual.isUnreachableMessage,
+    TRACKER_CREDENTIALS_UNREADABLE_ERROR: actual.TRACKER_CREDENTIALS_UNREADABLE_ERROR,
+    sanitizeNetworkError: vi.fn((msg: string) => msg),
+  }
+})
 
 vi.mock("@/lib/logger", () => ({
   log: {
@@ -71,10 +78,6 @@ vi.mock("@/lib/download-client-scheduler", () => ({
   startClientScheduler: vi.fn(),
   stopClientScheduler: vi.fn(),
   ensureClientSchedulerRunning: vi.fn(),
-}))
-
-vi.mock("@/data/tracker-registry", () => ({
-  findRegistryEntry: vi.fn().mockReturnValue(undefined),
 }))
 
 vi.mock("node-cron", () => ({
@@ -101,11 +104,17 @@ vi.mock("@/lib/notifications/dispatch", () => ({
 // ---------------------------------------------------------------------------
 
 import { POST as ResumePost } from "@/app/api/trackers/[id]/resume/route"
-import { getAdapter } from "@/lib/adapters"
 import { authenticate, parseTrackerId } from "@/lib/api-helpers"
 import { decrypt } from "@/lib/crypto"
 import { db } from "@/lib/db"
-import { POLL_FAILURE_THRESHOLD, pollAllTrackers, pollTracker } from "@/lib/tracker-scheduler"
+import { NON_CREDENTIAL_PAUSE_THRESHOLD, POLL_FAILURE_THRESHOLD } from "@/lib/limits"
+import { getAdapter } from "@/lib/tracker-platforms"
+import { pollAllTrackers, pollTracker } from "@/lib/tracker-scheduler"
+import {
+  pauseRetryRunsAt,
+  TRACKER_UNLINKED_ERROR,
+  UNLINKED_RESTORE_ERROR,
+} from "@/lib/tracker-status"
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -157,6 +166,7 @@ function makeTrackerRow(overrides: Record<string, unknown> = {}) {
     baseUrl: "https://aither.cc",
     apiPath: "/api/user",
     platformType: "unit3d",
+    registrySlug: "aither",
     encryptedApiToken: "enc-token",
     isActive: true,
     lastPolledAt: null,
@@ -213,7 +223,7 @@ function mockFailureAdapter(message = "Connection refused") {
 }
 
 // ---------------------------------------------------------------------------
-// pollTracker — success path
+// pollTracker, success path
 // ---------------------------------------------------------------------------
 
 describe("pollTracker: success path", () => {
@@ -236,7 +246,7 @@ describe("pollTracker: success path", () => {
     // db.insert for the snapshot
     mockInsertChain()
 
-    await pollTracker(1, MOCK_KEY, false)
+    await expect(pollTracker(1, MOCK_KEY, false, undefined)).resolves.toBe(true)
 
     // The final update must set consecutiveFailures: 0, pausedAt: null, lastErrorAt: null
     const setCalls = updateChain.set.mock.calls
@@ -256,7 +266,7 @@ describe("pollTracker: success path", () => {
     mockUpdateChain()
     const insertChain = mockInsertChain()
 
-    await pollTracker(1, MOCK_KEY, false)
+    await pollTracker(1, MOCK_KEY, false, undefined)
 
     expect(db.insert).toHaveBeenCalled()
     expect(insertChain.values).toHaveBeenCalledWith(
@@ -282,8 +292,8 @@ describe("pollTracker: success path", () => {
     mockUpdateChain()
     const insertChain = mockInsertChain()
 
-    // Call without the 7th arg — isManual must default to false
-    await pollTracker(1, MOCK_KEY, false)
+    // Call without the 7th arg, isManual must default to false
+    await pollTracker(1, MOCK_KEY, false, undefined)
 
     // The first insert call is for trackerSnapshots; check its values argument
     expect(insertChain.values).toHaveBeenCalledWith(expect.objectContaining({ isManual: false }))
@@ -314,7 +324,7 @@ describe("pollTracker: success path", () => {
       mockSelectOnce([makeTrackerRow({ isActive: false })])
     )
 
-    await pollTracker(1, MOCK_KEY, false)
+    await expect(pollTracker(1, MOCK_KEY, false, undefined)).resolves.toBe(false)
 
     expect(db.insert).not.toHaveBeenCalled()
     expect(db.update).not.toHaveBeenCalled()
@@ -323,7 +333,7 @@ describe("pollTracker: success path", () => {
   it("does nothing when tracker row is not found", async () => {
     ;(db.select as ReturnType<typeof vi.fn>).mockReturnValue(mockSelectOnce([]))
 
-    await pollTracker(1, MOCK_KEY, false)
+    await pollTracker(1, MOCK_KEY, false, undefined)
 
     expect(db.insert).not.toHaveBeenCalled()
     expect(db.update).not.toHaveBeenCalled()
@@ -331,7 +341,7 @@ describe("pollTracker: success path", () => {
 })
 
 // ---------------------------------------------------------------------------
-// pollTracker — failure path: atomic increment
+// pollTracker, failure path: atomic increment
 // ---------------------------------------------------------------------------
 
 describe("pollTracker: failure path — consecutiveFailures increment", () => {
@@ -349,9 +359,9 @@ describe("pollTracker: failure path — consecutiveFailures increment", () => {
     // Simulate DB returning new count = 2 (below threshold), pausedAt still null
     const updateChain = mockUpdateChain([{ consecutiveFailures: 2, pausedAt: null }])
 
-    await pollTracker(1, MOCK_KEY, false)
+    await expect(pollTracker(1, MOCK_KEY, false, undefined)).resolves.toBe(false)
 
-    // The failure update must use sql expressions for both consecutiveFailures and pausedAt —
+    // The failure update must use sql expressions for both consecutiveFailures and pausedAt,
     // not raw numbers or null. Find the set call that contains lastError.
     const failureSetCall = updateChain.set.mock.calls.find((call: unknown[]) => {
       const arg = call[0] as Record<string, unknown>
@@ -361,37 +371,74 @@ describe("pollTracker: failure path — consecutiveFailures increment", () => {
     const arg = (failureSetCall as unknown[])[0] as Record<string, unknown>
     // consecutiveFailures must be an actual Drizzle SQL expression, not a literal number
     expect(arg.consecutiveFailures).toBeInstanceOf(SQL)
-    // "Connection refused" is transient, so pausedAt must be left exactly as it
-    // is: a self-assign of the column, never a literal that could clobber it.
-    // A transient failure must never be able to pause a tracker, because that
-    // is how a brief outage blinded all six trackers on 2026-08-16.
-    const { trackers } = await import("@/lib/db/schema")
-    expect(arg.pausedAt).toBe(trackers.pausedAt)
-    expect(arg.pausedAt).not.toBeInstanceOf(SQL)
+    // COALESCE keeps a genuine pause; a transient failure only reaches it at the 24 failure ceiling.
+    const { sql: text, params } = new PgDialect().sqlToQuery(arg.pausedAt as SQL)
+    expect(text).toMatch(/^COALESCE\("trackers"\."paused_at", CASE WHEN /)
+    expect(params).toContain(NON_CREDENTIAL_PAUSE_THRESHOLD)
+  })
+
+  it("pauses a non-credential failure only at the ceiling threshold", async () => {
+    ;(db.select as ReturnType<typeof vi.fn>).mockReturnValue(
+      mockSelectOnce([makeTrackerRow({ consecutiveFailures: 23 })])
+    )
+    mockFailureAdapter("Tracker returned an unexpected response")
+    const updateChain = mockUpdateChain([{ consecutiveFailures: 24, pausedAt: new Date() }])
+    await pollTracker(1, MOCK_KEY, false, undefined)
+    const arg = updateChain.set.mock.calls
+      .map((call: unknown[]) => call[0] as Record<string, unknown>)
+      .find((set) => set.lastError !== undefined)
+    const { params } = new PgDialect().sqlToQuery(arg?.pausedAt as SQL)
+    expect(params).toContain(NON_CREDENTIAL_PAUSE_THRESHOLD)
+    expect(params).not.toContain(POLL_FAILURE_THRESHOLD)
   })
 
   it("uses the CASE expression to pause only on a credential failure", async () => {
     ;(db.select as ReturnType<typeof vi.fn>).mockReturnValue(
       mockSelectOnce([makeTrackerRow({ consecutiveFailures: 3 })])
     )
-    // sanitizeNetworkError is mocked to an identity here, so throw the phrase
-    // it would really produce. A dead session is the one class of failure a
-    // human actually has to fix, so it is allowed to pause the tracker.
+    // sanitizeNetworkError is mocked to an identity, so throw the phrase it would produce.
     mockFailureAdapter("Session expired")
     const updateChain = mockUpdateChain([
       { consecutiveFailures: POLL_FAILURE_THRESHOLD, pausedAt: new Date() },
     ])
 
-    await pollTracker(1, MOCK_KEY, false)
+    await pollTracker(1, MOCK_KEY, false, undefined)
 
-    const failureSetCall = updateChain.set.mock.calls.find((call: unknown[]) => {
-      const arg = call[0] as Record<string, unknown>
-      return arg.lastError !== undefined
-    })
+    const arg = updateChain.set.mock.calls
+      .map((call: unknown[]) => call[0] as Record<string, unknown>)
+      .find((set) => set.lastError !== undefined)
+    expect(arg?.lastError).toBe("Session expired")
+    expect(arg?.pausedAt).toBeInstanceOf(SQL)
+  })
+
+  // An empty API token decrypts cleanly (crypto.ts accepts a zero-length
+  // plaintext), so it reaches the poll instead of failing at decrypt. It must
+  // still be reported as a missing key rather than spending a doomed request
+  // and surfacing the tracker's 401 as a generic auth failure.
+  it("fails locally with a missing-key error when the API token decrypts to empty", async () => {
+    ;(decrypt as ReturnType<typeof vi.fn>).mockReturnValue("")
+    ;(db.select as ReturnType<typeof vi.fn>).mockReturnValue(
+      mockSelectOnce([makeTrackerRow({ consecutiveFailures: 0 })])
+    )
+    // A perfectly working adapter is available on purpose: the point is that an
+    // empty token must never reach it, so this must fail without it being used.
+    const adapter = mockSuccessAdapter()
+    const updateChain = mockUpdateChain([{ consecutiveFailures: 1, pausedAt: null }])
+
+    await pollTracker(1, MOCK_KEY, false, undefined)
+
+    // Must be a recorded failure, the success path writes lastError: null, so
+    // match on a string specifically rather than merely "defined".
+    const failureSetCall = updateChain.set.mock.calls.find(
+      (call: unknown[]) => typeof (call[0] as Record<string, unknown>).lastError === "string"
+    )
     expect(failureSetCall).toBeDefined()
     const arg = (failureSetCall as unknown[])[0] as Record<string, unknown>
-    expect(arg.lastError).toBe("Session expired")
-    expect(arg.pausedAt).toBeInstanceOf(SQL)
+    expect(arg.lastError).toMatch(/API key is missing or invalid/)
+
+    // No adapter was resolved and no request went out, despite one being ready.
+    expect(getAdapter).not.toHaveBeenCalled()
+    expect(adapter.fetchStats).not.toHaveBeenCalled()
   })
 
   it("does NOT set pausedAt when failures are below threshold", async () => {
@@ -403,12 +450,12 @@ describe("pollTracker: failure path — consecutiveFailures increment", () => {
     // Return new count = 3 (below threshold), pausedAt remains null
     mockUpdateChain([{ consecutiveFailures: POLL_FAILURE_THRESHOLD - 1, pausedAt: null }])
 
-    await pollTracker(1, MOCK_KEY, false)
+    await pollTracker(1, MOCK_KEY, false, undefined)
 
-    // db.update called exactly once — single atomic operation
+    // db.update called exactly once, single atomic operation
     expect(db.update).toHaveBeenCalledTimes(1)
 
-    // log.warn must NOT fire because returning.pausedAt is null
+    // log.warn must not fire because returning.pausedAt is null
     const { log } = await import("@/lib/logger")
     expect(log.warn).not.toHaveBeenCalledWith(
       expect.objectContaining({}),
@@ -426,9 +473,9 @@ describe("pollTracker: failure path — consecutiveFailures increment", () => {
     const autoPassedAt = new Date()
     mockUpdateChain([{ consecutiveFailures: POLL_FAILURE_THRESHOLD, pausedAt: autoPassedAt }])
 
-    await pollTracker(1, MOCK_KEY, false)
+    await pollTracker(1, MOCK_KEY, false, undefined)
 
-    // Only ONE db.update call — the atomic CASE expression handles everything
+    // Only one db.update call, the atomic CASE expression handles everything
     expect(db.update).toHaveBeenCalledTimes(1)
 
     // log.warn must fire because returning.pausedAt is truthy
@@ -439,6 +486,72 @@ describe("pollTracker: failure path — consecutiveFailures increment", () => {
     )
   })
 
+  describe("a tracker already paused that fails again", () => {
+    const pausedAt = new Date("2026-11-01T02:30:00Z")
+
+    beforeEach(() => {
+      ;(db.select as ReturnType<typeof vi.fn>).mockReturnValue(
+        mockSelectOnce([makeTrackerRow({ consecutiveFailures: POLL_FAILURE_THRESHOLD, pausedAt })])
+      )
+      mockFailureAdapter()
+    })
+
+    it("keeps the time the pause began", async () => {
+      mockFailureAdapter("Authentication failed")
+      const updateChain = mockUpdateChain([
+        { consecutiveFailures: POLL_FAILURE_THRESHOLD + 1, pausedAt },
+      ])
+
+      await pollTracker(1, MOCK_KEY, false, undefined)
+
+      const arg = updateChain.set.mock.calls
+        .map((call: unknown[]) => call[0] as Record<string, unknown>)
+        .find((set) => set.lastError !== undefined)
+      // Rendered, since the database decides: a stored pause wins, and only a
+      // row without one is paused at the threshold.
+      const { sql: text } = new PgDialect().sqlToQuery(arg?.pausedAt as SQL)
+      expect(text).toMatch(/^COALESCE\("trackers"\."paused_at", CASE WHEN /)
+    })
+
+    it("logs a failed retry, not a new auto-pause", async () => {
+      mockUpdateChain([{ consecutiveFailures: POLL_FAILURE_THRESHOLD + 1, pausedAt }])
+
+      await pollTracker(1, MOCK_KEY, false, undefined)
+
+      const { log } = await import("@/lib/logger")
+      expect(log.warn).not.toHaveBeenCalledWith(
+        expect.anything(),
+        expect.stringContaining("auto-paused")
+      )
+      expect(log.info).toHaveBeenCalledWith(
+        expect.objectContaining({ consecutiveFailures: POLL_FAILURE_THRESHOLD + 1 }),
+        "Paused tracker 1 failed again"
+      )
+    })
+
+    // The scheduler never retries a hard pause, so only Poll Now reaches one.
+    it("sends nothing when Poll Now fails on a pause the tracker refused", async () => {
+      ;(db.select as ReturnType<typeof vi.fn>).mockReturnValue(
+        mockSelectOnce([
+          makeTrackerRow({
+            consecutiveFailures: POLL_FAILURE_THRESHOLD,
+            pausedAt,
+            lastError: "Authentication failed",
+          }),
+        ])
+      )
+      mockFailureAdapter("Authentication failed")
+      mockUpdateChain([{ consecutiveFailures: POLL_FAILURE_THRESHOLD + 1, pausedAt }])
+      const { dispatchNotifications } = await import("@/lib/notifications/dispatch")
+
+      await expect(
+        pollTracker(1, MOCK_KEY, false, undefined, undefined, undefined, true)
+      ).resolves.toBe(false)
+
+      expect(dispatchNotifications).not.toHaveBeenCalled()
+    })
+  })
+
   it("records lastError message when poll fails", async () => {
     ;(db.select as ReturnType<typeof vi.fn>).mockReturnValue(mockSelectOnce([makeTrackerRow()]))
     mockFailureAdapter("Bad API key")
@@ -446,7 +559,7 @@ describe("pollTracker: failure path — consecutiveFailures increment", () => {
     // Return both fields so the warn-check branch works correctly
     const updateChain = mockUpdateChain([{ consecutiveFailures: 1, pausedAt: null }])
 
-    await pollTracker(1, MOCK_KEY, false)
+    await pollTracker(1, MOCK_KEY, false, undefined)
 
     const setArg = updateChain.set.mock.calls[0]?.[0] as Record<string, unknown>
     expect(setArg.lastError).toBe("Bad API key")
@@ -459,7 +572,7 @@ describe("pollTracker: failure path — consecutiveFailures increment", () => {
     const updateChain = mockUpdateChain([{ consecutiveFailures: 1, pausedAt: null }])
 
     const before = new Date()
-    await pollTracker(1, MOCK_KEY, false)
+    await pollTracker(1, MOCK_KEY, false, undefined)
     const after = new Date()
 
     // Find the set call that carries lastError (the failure update)
@@ -480,7 +593,7 @@ describe("pollTracker: failure path — consecutiveFailures increment", () => {
 })
 
 // ---------------------------------------------------------------------------
-// pollTracker — POLL_FAILURE_THRESHOLD constant
+// pollTracker, POLL_FAILURE_THRESHOLD constant
 // ---------------------------------------------------------------------------
 
 describe("POLL_FAILURE_THRESHOLD", () => {
@@ -490,7 +603,7 @@ describe("POLL_FAILURE_THRESHOLD", () => {
 })
 
 // ---------------------------------------------------------------------------
-// pollAllTrackers — skip paused trackers
+// pollAllTrackers, skip paused trackers
 // ---------------------------------------------------------------------------
 
 describe("pollAllTrackers: skips paused trackers", () => {
@@ -502,7 +615,7 @@ describe("pollAllTrackers: skips paused trackers", () => {
     const pausedTracker = makeTrackerRow({
       id: 1,
       pausedAt: new Date("2026-03-15"),
-      lastPolledAt: new Date(Date.now() - 2 * 60 * 60 * 1000), // 2h ago — overdue
+      lastPolledAt: new Date(Date.now() - 2 * 60 * 60 * 1000), // 2h ago, overdue
       isActive: true,
     })
 
@@ -536,7 +649,7 @@ describe("pollAllTrackers: skips paused trackers", () => {
       .mockReturnValueOnce(settingsChain)
       .mockReturnValueOnce(trackersChain)
 
-    // pollTracker internals would fire db.select again — intercept and confirm it never does
+    // pollTracker internals would fire db.select again, intercept and confirm it never does
     ;(db.insert as ReturnType<typeof vi.fn>).mockReturnValue({
       values: vi.fn().mockResolvedValue(undefined),
     })
@@ -552,7 +665,7 @@ describe("pollAllTrackers: skips paused trackers", () => {
     const overdueTracker = makeTrackerRow({
       id: 2,
       pausedAt: null,
-      lastPolledAt: new Date(Date.now() - 2 * 60 * 60 * 1000), // 2h ago — overdue
+      lastPolledAt: new Date(Date.now() - 2 * 60 * 60 * 1000), // 2h ago, overdue
       isActive: true,
     })
 
@@ -599,6 +712,332 @@ describe("pollAllTrackers: skips paused trackers", () => {
   })
 })
 
+describe("pollAllTrackers: backoff for a tracker failing without a pause", () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  async function runWith(tracker: ReturnType<typeof makeTrackerRow>) {
+    const settingsChain = {
+      from: vi.fn().mockReturnValue({
+        limit: vi.fn().mockResolvedValue([
+          {
+            storeUsernames: true,
+            snapshotRetentionDays: null,
+            trackerPollIntervalMinutes: 60,
+            proxyEnabled: false,
+            proxyType: "socks5",
+            proxyHost: null,
+            proxyPort: 1080,
+            proxyUsername: null,
+            encryptedProxyPassword: null,
+          },
+        ]),
+      }),
+    }
+    const trackersChain = {
+      from: vi.fn().mockReturnValue({ where: vi.fn().mockResolvedValue([tracker]) }),
+    }
+    const detail = mockSelectOnce([tracker])
+    ;(db.select as ReturnType<typeof vi.fn>)
+      .mockReturnValueOnce(settingsChain)
+      .mockReturnValueOnce(trackersChain)
+      .mockReturnValue({ from: vi.fn().mockReturnValue(detail) })
+    ;(decrypt as ReturnType<typeof vi.fn>).mockReturnValue("plain-token")
+    mockSuccessAdapter()
+    mockUpdateChain()
+    const insertChain = mockInsertChain()
+    await pollAllTrackers(MOCK_KEY)
+    return insertChain
+  }
+
+  const minutesAgo = (m: number) => new Date(Date.now() - m * 60_000)
+
+  it("skips a failing tracker inside its backoff window", async () => {
+    const insertChain = await runWith(
+      makeTrackerRow({
+        pausedAt: null,
+        lastPolledAt: minutesAgo(180),
+        consecutiveFailures: 3, // 20 minute backoff
+        lastError: "Request timed out",
+        lastErrorAt: minutesAgo(10),
+      })
+    )
+    expect(insertChain.values).not.toHaveBeenCalled()
+  })
+
+  it("retries a failing tracker once its backoff has passed", async () => {
+    const insertChain = await runWith(
+      makeTrackerRow({
+        pausedAt: null,
+        lastPolledAt: minutesAgo(180),
+        consecutiveFailures: 3,
+        lastError: "Request timed out",
+        lastErrorAt: minutesAgo(25),
+      })
+    )
+    expect(insertChain.values).toHaveBeenCalled()
+  })
+
+  it("holds a rate-limited tracker for the full hour", async () => {
+    const insertChain = await runWith(
+      makeTrackerRow({
+        pausedAt: null,
+        lastPolledAt: minutesAgo(180),
+        consecutiveFailures: 1,
+        lastError: "IP temporarily banned by tracker",
+        lastErrorAt: minutesAgo(30),
+      })
+    )
+    expect(insertChain.values).not.toHaveBeenCalled()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// pollAllTrackers, retries of a tracker paused while unreachable
+// ---------------------------------------------------------------------------
+
+describe("pollAllTrackers: retries a tracker paused while unreachable", () => {
+  const NOW = new Date("2026-11-01T12:00:00Z")
+  const HOUR = 60 * 60_000
+  const ago = (ms: number) => new Date(NOW.getTime() - ms)
+
+  // Paused an hour ago at the fourth timeout, on an hourly poll.
+  function pausedRow(overrides: Record<string, unknown> = {}) {
+    return makeTrackerRow({
+      pausedAt: ago(HOUR),
+      userPausedAt: null,
+      lastError: "Request timed out",
+      lastErrorAt: ago(HOUR),
+      consecutiveFailures: POLL_FAILURE_THRESHOLD,
+      lastPolledAt: ago(5 * HOUR),
+      ...overrides,
+    })
+  }
+
+  // One poll cycle: settings, the active rows, then pollTracker's own reads.
+  // A cycle that polls nothing returns after the second select.
+  function mockPollCycle(row: Record<string, unknown>) {
+    const settingsChain = {
+      from: vi.fn().mockReturnValue({
+        limit: vi.fn().mockResolvedValue([
+          {
+            storeUsernames: true,
+            snapshotRetentionDays: null,
+            trackerPollIntervalMinutes: 60,
+            proxyEnabled: false,
+            proxyType: "socks5",
+            proxyHost: null,
+            proxyPort: 1080,
+            proxyUsername: null,
+            encryptedProxyPassword: null,
+          },
+        ]),
+      }),
+    }
+    const trackersChain = {
+      from: vi.fn().mockReturnValue({ where: vi.fn().mockResolvedValue([row]) }),
+    }
+    ;(db.select as ReturnType<typeof vi.fn>)
+      .mockReturnValueOnce(settingsChain)
+      .mockReturnValueOnce(trackersChain)
+      .mockReturnValue({ from: vi.fn().mockReturnValue(mockSelectOnce([row])) })
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.useFakeTimers({ toFake: ["Date"] })
+    vi.setSystemTime(NOW)
+    ;(decrypt as ReturnType<typeof vi.fn>).mockReturnValue("plain-token")
+    mockInsertChain()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it("retries once one poll interval has passed, and a success un-pauses it", async () => {
+    mockPollCycle(pausedRow())
+    const adapter = mockSuccessAdapter()
+    const update = mockUpdateChain()
+
+    await pollAllTrackers(MOCK_KEY)
+
+    expect(adapter.fetchStats).toHaveBeenCalledTimes(1)
+    expect(update.set).toHaveBeenCalledWith(
+      expect.objectContaining({ pausedAt: null, consecutiveFailures: 0, lastError: null })
+    )
+  })
+
+  it("retries a ceiling pause left by an unreachable host, once the 6h cap passes", async () => {
+    mockPollCycle(
+      pausedRow({
+        consecutiveFailures: NON_CREDENTIAL_PAUSE_THRESHOLD,
+        lastErrorAt: ago(7 * HOUR),
+      })
+    )
+    const adapter = mockSuccessAdapter()
+    mockUpdateChain()
+
+    await pollAllTrackers(MOCK_KEY)
+
+    expect(adapter.fetchStats).toHaveBeenCalledTimes(1)
+  })
+
+  it("leaves a ceiling pause left by any other error paused", async () => {
+    mockPollCycle(
+      pausedRow({
+        consecutiveFailures: NON_CREDENTIAL_PAUSE_THRESHOLD,
+        lastError: "Tracker returned an unexpected response",
+        lastErrorAt: ago(48 * HOUR),
+      })
+    )
+    const adapter = mockSuccessAdapter()
+    mockUpdateChain()
+
+    await pollAllTrackers(MOCK_KEY)
+
+    expect(adapter.fetchStats).not.toHaveBeenCalled()
+  })
+
+  it("retries a pause left by a gateway failure", async () => {
+    mockPollCycle(pausedRow({ lastError: "API returned 502" }))
+    const adapter = mockSuccessAdapter()
+    mockUpdateChain()
+
+    await pollAllTrackers(MOCK_KEY)
+
+    expect(adapter.fetchStats).toHaveBeenCalledTimes(1)
+  })
+
+  // The cycle takes in a poll due within its 60-second batch tolerance, the
+  // same as an overdue one.
+  it.each([
+    ["retries with a minute of the wait left", HOUR - 60_000, 1],
+    ["waits with a minute and a millisecond left", HOUR - 60_001, 0],
+  ])("%s", async (_, sinceFailure, polls) => {
+    mockPollCycle(pausedRow({ lastErrorAt: ago(sinceFailure) }))
+    const adapter = mockSuccessAdapter()
+    mockUpdateChain()
+
+    await pollAllTrackers(MOCK_KEY)
+
+    expect(adapter.fetchStats).toHaveBeenCalledTimes(polls)
+  })
+
+  // A manual poll failed between the five-minute marks. The banner names the
+  // noon check, and the cycle polls at that one and not the one before.
+  it.each([
+    ["polls at the check the banner names", 0, 1],
+    ["waits at the check before it", 5 * 60_000, 0],
+  ])("%s, after a manual poll off the marks", async (_, early, polls) => {
+    const row = pausedRow({ lastErrorAt: new Date("2026-11-01T10:58:30Z") })
+    expect(pauseRetryRunsAt(row, 60)).toEqual(NOW)
+    vi.setSystemTime(new Date(NOW.getTime() - early))
+    mockPollCycle(row)
+    const adapter = mockSuccessAdapter()
+    mockUpdateChain()
+
+    await pollAllTrackers(MOCK_KEY)
+
+    expect(adapter.fetchStats).toHaveBeenCalledTimes(polls)
+  })
+
+  // One retry has failed, so the wait is two hours.
+  it.each([
+    ["waits 90 minutes into the doubled wait", 90 * 60_000, 0],
+    ["retries once the doubled wait has passed", 2 * HOUR, 1],
+  ])("%s", async (_, sinceFailure, polls) => {
+    mockPollCycle(
+      pausedRow({ consecutiveFailures: POLL_FAILURE_THRESHOLD + 1, lastErrorAt: ago(sinceFailure) })
+    )
+    const adapter = mockSuccessAdapter()
+    mockUpdateChain()
+
+    await pollAllTrackers(MOCK_KEY)
+
+    expect(adapter.fetchStats).toHaveBeenCalledTimes(polls)
+  })
+
+  it.each([
+    ["a user pause", { userPausedAt: ago(30 * 60_000) }],
+    ["a restore pause", { registrySlug: null, lastError: UNLINKED_RESTORE_ERROR }],
+    ["a pause the tracker answered", { lastError: "Authentication failed" }],
+  ])("never polls %s, however long ago it failed", async (_, overrides) => {
+    mockPollCycle(pausedRow({ lastErrorAt: ago(48 * HOUR), ...overrides }))
+    mockSuccessAdapter()
+
+    await pollAllTrackers(MOCK_KEY)
+
+    expect(db.select).toHaveBeenCalledTimes(2)
+  })
+
+  it("sends nothing when a retry fails for the same reason", async () => {
+    mockPollCycle(pausedRow())
+    const adapter = mockFailureAdapter("Request timed out")
+    mockUpdateChain([{ consecutiveFailures: POLL_FAILURE_THRESHOLD + 1, pausedAt: ago(HOUR) }])
+    const { dispatchNotifications } = await import("@/lib/notifications/dispatch")
+
+    await pollAllTrackers(MOCK_KEY)
+
+    expect(adapter.fetchStats).toHaveBeenCalledTimes(1)
+    expect(dispatchNotifications).not.toHaveBeenCalled()
+  })
+
+  it("stops retrying once a retry is refused, and says so once", async () => {
+    mockPollCycle(pausedRow())
+    const adapter = mockFailureAdapter("Authentication failed")
+    const update = mockUpdateChain([
+      { consecutiveFailures: POLL_FAILURE_THRESHOLD + 1, pausedAt: ago(HOUR) },
+    ])
+    const { dispatchNotifications } = await import("@/lib/notifications/dispatch")
+
+    await pollAllTrackers(MOCK_KEY)
+
+    expect(adapter.fetchStats).toHaveBeenCalledTimes(1)
+    // The one notification carries the pause, which adds the "stays paused" line.
+    expect(dispatchNotifications).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(dispatchNotifications).mock.calls[0][0]).toEqual(
+      expect.objectContaining({
+        trackerDown: true,
+        trackerError: "Authentication failed",
+        trackerPausedAt: ago(HOUR).toISOString(),
+      })
+    )
+
+    // The next cycle reads the row the failure wrote, long after any wait.
+    const written = update.set.mock.calls
+      .map((call: unknown[]) => call[0] as Record<string, unknown>)
+      .find((set) => typeof set.lastError === "string")
+    vi.setSystemTime(new Date(NOW.getTime() + 48 * HOUR))
+    mockPollCycle(
+      pausedRow({
+        lastError: written?.lastError,
+        lastErrorAt: written?.lastErrorAt,
+        consecutiveFailures: POLL_FAILURE_THRESHOLD + 1,
+      })
+    )
+
+    await pollAllTrackers(MOCK_KEY)
+
+    expect(adapter.fetchStats).toHaveBeenCalledTimes(1)
+  })
+
+  it("still notifies a failure before any pause", async () => {
+    mockPollCycle(makeTrackerRow({ lastPolledAt: ago(2 * HOUR), lastError: null, pausedAt: null }))
+    mockFailureAdapter("Request timed out")
+    mockUpdateChain([{ consecutiveFailures: 1, pausedAt: null }])
+    const { dispatchNotifications } = await import("@/lib/notifications/dispatch")
+
+    await pollAllTrackers(MOCK_KEY)
+
+    expect(dispatchNotifications).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(dispatchNotifications).mock.calls[0][0]).toEqual(
+      expect.objectContaining({ trackerDown: true, trackerPausedAt: null })
+    )
+  })
+})
+
 // ---------------------------------------------------------------------------
 // POST /api/trackers/[id]/resume
 // ---------------------------------------------------------------------------
@@ -622,6 +1061,7 @@ describe("POST /api/trackers/[id]/resume", () => {
               pausedAt: new Date("2026-03-15"),
               consecutiveFailures: 4,
               lastError: "API returned 429",
+              registrySlug: "aither",
             },
           ]),
         }),
@@ -654,6 +1094,7 @@ describe("POST /api/trackers/[id]/resume", () => {
               pausedAt: new Date("2026-03-15"),
               consecutiveFailures: 4,
               lastError: "API returned 429",
+              registrySlug: "aither",
             },
           ]),
         }),
@@ -684,7 +1125,9 @@ describe("POST /api/trackers/[id]/resume", () => {
         where: vi.fn().mockReturnValue({
           limit: vi
             .fn()
-            .mockResolvedValue([{ pausedAt: null, consecutiveFailures: 0, lastError: null }]),
+            .mockResolvedValue([
+              { pausedAt: null, consecutiveFailures: 0, lastError: null, registrySlug: "aither" },
+            ]),
         }),
       }),
     }
@@ -699,6 +1142,33 @@ describe("POST /api/trackers/[id]/resume", () => {
     expect(data.success).toBe(true)
     expect(data.alreadyResumed).toBe(true)
     // No update should have been issued
+    expect(db.update).not.toHaveBeenCalled()
+  })
+
+  // An unlinked row is never polled, so resuming it would only hide why it is
+  // paused. The refusal comes before the not-paused check, so it applies either way.
+  it.each([
+    ["paused", new Date("2026-03-15")],
+    ["not paused", null],
+  ])("refuses an unlinked tracker that is %s, without writing", async (_state, pausedAt) => {
+    const selectChain = {
+      from: vi.fn().mockReturnValue({
+        where: vi.fn().mockReturnValue({
+          limit: vi
+            .fn()
+            .mockResolvedValue([
+              { pausedAt, consecutiveFailures: 0, lastError: null, registrySlug: null },
+            ]),
+        }),
+      }),
+    }
+    ;(db.select as ReturnType<typeof vi.fn>).mockReturnValue(selectChain)
+
+    const request = makeRequest("http://localhost/api/trackers/1/resume")
+    const response = await ResumePost(request, { params: Promise.resolve({ id: "1" }) })
+
+    expect(response.status).toBe(400)
+    await expect(response.json()).resolves.toEqual({ error: TRACKER_UNLINKED_ERROR })
     expect(db.update).not.toHaveBeenCalled()
   })
 
@@ -754,6 +1224,7 @@ describe("POST /api/trackers/[id]/resume", () => {
               pausedAt: new Date("2026-03-15"),
               consecutiveFailures: 4,
               lastError: "API returned 429",
+              registrySlug: "aither",
             },
           ]),
         }),
@@ -803,11 +1274,11 @@ describe("post-resume behavior: clean slate after resume", () => {
     // Failure increments 0+1=1, which is below threshold, so pausedAt stays null
     mockUpdateChain([{ consecutiveFailures: 1, pausedAt: null }])
 
-    await pollTracker(1, MOCK_KEY, false)
+    await pollTracker(1, MOCK_KEY, false, undefined)
 
     expect(db.update).toHaveBeenCalledTimes(1)
 
-    // log.warn should NOT fire (no auto-pause, just a failure increment)
+    // log.warn should not fire (no auto-pause, just a failure increment)
     const { log } = await import("@/lib/logger")
     expect(log.warn).not.toHaveBeenCalledWith(
       expect.objectContaining({}),
@@ -831,7 +1302,7 @@ describe("post-resume behavior: clean slate after resume", () => {
     const updateChain = mockUpdateChain()
     mockInsertChain()
 
-    await pollTracker(1, MOCK_KEY, false)
+    await pollTracker(1, MOCK_KEY, false, undefined)
 
     const setCalls = updateChain.set.mock.calls
     const successReset = setCalls.find(
@@ -844,7 +1315,7 @@ describe("post-resume behavior: clean slate after resume", () => {
 })
 
 // ---------------------------------------------------------------------------
-// pruneOldSnapshots — excludes user-paused trackers
+// pruneOldSnapshots, excludes user-paused trackers
 // ---------------------------------------------------------------------------
 
 describe("pruneOldSnapshots: excludes snapshots for user-paused trackers", () => {
@@ -874,13 +1345,13 @@ describe("pruneOldSnapshots: excludes snapshots for user-paused trackers", () =>
     // db.delete must have been called
     expect(db.delete).toHaveBeenCalled()
 
-    // The .where() on delete must have been called — carries the AND condition
+    // The .where() on delete must have been called, carries the AND condition
     expect(mockWhere).toHaveBeenCalled()
 
     // The where argument must be an AND expression (Drizzle SQL object), not a bare lt()
     const whereArg = mockWhere.mock.calls[0]?.[0]
     expect(whereArg).toBeDefined()
-    // Drizzle builds SQL objects — not primitives. Verify it is an object (the AND clause).
+    // Drizzle builds SQL objects, not primitives. Verify it is an object (the AND clause).
     expect(typeof whereArg).toBe("object")
     expect(whereArg).not.toBeNull()
   })

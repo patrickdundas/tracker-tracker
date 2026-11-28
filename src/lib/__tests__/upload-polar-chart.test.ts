@@ -11,6 +11,7 @@ const makeSnapshot = (overrides: Partial<Snapshot> = {}): Snapshot => ({
   uploadedBytes: "1000000000",
   downloadedBytes: "500000000",
   ratio: 2.0,
+  ratioIsInfinite: false,
   bufferBytes: "500000000",
   seedbonus: null,
   seedingCount: 10,
@@ -142,7 +143,7 @@ describe("computeHourlyAverages (upload)", () => {
   })
 
   it("sorts snapshots by polledAt before computing deltas", () => {
-    // Provide snapshots in reversed order — the function must sort them first
+    // Provide snapshots in reversed order, the function must sort them first
     const snapshots = [
       makeSnapshot({ polledAt: isoAt(0, 10), uploadedBytes: String(GiB) }),
       makeSnapshot({ polledAt: isoAt(0, 8), uploadedBytes: "0" }),

@@ -28,7 +28,7 @@ export interface NotificationThresholds {
   bonusCapLimit?: number // default 99999, used for MAM specifically
   vipExpiringDays?: number // default 7
   unsatisfiedLimitPercent?: number // default 80
-  hnrSustainedPolls?: number // default 3 — consecutive polls an HnR rise must hold before notifying
+  hnrSustainedPolls?: number // default 6, consecutive polls an HnR rise must hold
 }
 
 export interface DiscordConfig {
@@ -55,11 +55,7 @@ export interface EmailConfig {
 }
 
 export type NotificationConfig =
-  | DiscordConfig
-  | GotifyConfig
-  | TelegramConfig
-  | SlackConfig
-  | EmailConfig
+  DiscordConfig | GotifyConfig | TelegramConfig | SlackConfig | EmailConfig
 
 export interface SnapshotContext {
   trackerId: number
@@ -69,9 +65,7 @@ export interface SnapshotContext {
   previousRatio: number | null
   currentHnrs: number | null
   previousHnrs: number | null
-  // Newest-first HnR samples INCLUDING the current one: [current, prev, prev-1, ...].
-  // Drives the sustained-increase gate; omitted by callers that have no history to offer
-  // (they fall back to the single-step previousHnrs comparison).
+  // Newest-first HnR samples including the current one. Without it the single-step check runs.
   recentHnrs?: (number | null)[]
   currentBufferBytes: bigint | null
   previousBufferBytes: bigint | null
@@ -85,8 +79,11 @@ export interface SnapshotContext {
   trackerIsActive: boolean
   trackerPausedAt: string | null
   trackerJoinedAt: string | null
+  // The effective requirement: live requiredRatio when the adapter reports
+  // one, registry minimumRatio otherwise (resolveRequiredRatio).
   minimumRatio: number | undefined
-  // Platform-specific extended fields; populated for MAM and AvistaZ, undefined for others
+  // Platform-specific fields. pollTracker fills them for MAM and for the
+  // DOWNLOAD_ALERT_PLATFORMS in tracker-scheduler.ts, and leaves them undefined for others.
   platformContext?: {
     currentSeedbonus: number | null
     previousSeedbonus: number | null
@@ -118,7 +115,7 @@ export function parseThresholds(raw: unknown): NotificationThresholds {
   }
 }
 
-// Type guards — validates shape only. Callers must also check target.type
+// Type guards: validates shape only. Callers must also check target.type
 // since DiscordConfig and SlackConfig share the same { webhookUrl } shape.
 export function isDiscordConfig(config: NotificationConfig): config is DiscordConfig {
   return "webhookUrl" in config && typeof config.webhookUrl === "string"
@@ -139,6 +136,28 @@ export function isNotificationConfig(value: unknown): value is NotificationConfi
     return true
   return false
 }
+
+/**
+ * Every boolean notify column on notification_targets. The PATCH route writes
+ * only the keys listed here, so a column missing from this list is accepted
+ * and silently dropped. notification-toggle-keys.test.ts pins it to the schema.
+ */
+export const NOTIFY_TOGGLE_KEYS = [
+  "notifyRatioDrop",
+  "notifyHitAndRun",
+  "notifyTrackerDown",
+  "notifyBufferMilestone",
+  "notifyWarned",
+  "notifyRatioDanger",
+  "notifyZeroSeeding",
+  "notifyRankChange",
+  "notifyAnniversary",
+  "notifyBonusCap",
+  "notifyVipExpiring",
+  "notifyUnsatisfiedLimit",
+  "notifyActiveHnrs",
+  "notifyDownloadDisabled",
+] as const
 
 // Discord webhook URL pattern
 export const DISCORD_WEBHOOK_RE = /^https:\/\/discord\.com\/api\/webhooks\/\d+\/[\w-]+$/

@@ -21,6 +21,9 @@ import {
   insideZoom,
 } from "./lib/chart-helpers"
 import { computeDailyDeltas } from "./lib/chart-transforms"
+import { OutageBandLegend } from "./lib/OutageBandLegend"
+import { useOutageBands } from "./lib/OutageBandsProvider"
+import { appendOutageBandSeries, polledAtRange } from "./lib/outage-bands"
 import {
   CHART_THEME,
   chartAxisLabel,
@@ -95,12 +98,12 @@ function buildDailyVolumeOption(trackerData: TrackerSnapshotSeries[]): EChartsOp
       barWidth: 12,
       data: sortedDays.map((day, i) => {
         const d = deltaMap.get(day)
-        // Clamp for stacked bar display — raw data may have negatives from tracker corrections
+        // Clamp for stacked bar display. Raw data may have negatives from tracker corrections
         const val = d ? Number((Math.max(0, d.uploadDelta) / divisor).toFixed(3)) : 0
         return [dayTimestamps[i], val] as [number, number]
       }),
       itemStyle: { color: tracker.color, borderRadius: [2, 2, 0, 0] },
-      emphasis: { itemStyle: { opacity: 1 } },
+      emphasis: { itemStyle: { shadowBlur: 8, shadowColor: tracker.color } },
     })
 
     series.push({
@@ -110,7 +113,7 @@ function buildDailyVolumeOption(trackerData: TrackerSnapshotSeries[]): EChartsOp
       barWidth: 12,
       data: sortedDays.map((day, i) => {
         const d = deltaMap.get(day)
-        // Clamp for stacked bar display — raw data may have negatives from tracker corrections
+        // Clamp for stacked bar display. Raw data may have negatives from tracker corrections
         const val = d ? -Number((Math.max(0, d.downloadDelta) / divisor).toFixed(3)) : 0
         return [dayTimestamps[i], val] as [number, number]
       }),
@@ -119,7 +122,7 @@ function buildDailyVolumeOption(trackerData: TrackerSnapshotSeries[]): EChartsOp
         opacity: 0.5,
         borderRadius: [0, 0, 2, 2],
       },
-      emphasis: { itemStyle: { opacity: 1 } },
+      emphasis: { itemStyle: { shadowBlur: 8, shadowColor: tracker.color } },
     })
   }
 
@@ -218,7 +221,7 @@ function buildRiverOption(trackerData: TrackerSnapshotSeries[]): EChartsOption {
   for (const day of sortedDays) {
     for (let ti = 0; ti < trackerDeltas.length; ti++) {
       const d = trackerDeltaMaps[ti].get(day)
-      // Clamp for stacked bar display — raw data may have negatives from tracker corrections
+      // Clamp for stacked bar display. Raw data may have negatives from tracker corrections
       const val = d ? Number((Math.max(0, d.uploadDelta) / divisor).toFixed(3)) : 0
       riverData.push([day, val, trackerDeltas[ti].name])
     }
@@ -464,6 +467,8 @@ function buildSumsOption(trackerData: TrackerSnapshotSeries[]): EChartsOption {
         lineStyle: {
           color: CHART_THEME.upload,
           width: 3,
+          shadowColor: CHART_THEME.upload,
+          shadowBlur: 12,
         },
         areaStyle: {
           color: {
@@ -492,6 +497,8 @@ function buildSumsOption(trackerData: TrackerSnapshotSeries[]): EChartsOption {
         lineStyle: {
           color: CHART_THEME.download,
           width: 3,
+          shadowColor: CHART_THEME.download,
+          shadowBlur: 12,
         },
         areaStyle: {
           color: {
@@ -518,6 +525,8 @@ function buildSumsOption(trackerData: TrackerSnapshotSeries[]): EChartsOption {
 
 function DailyVolumeChart({ trackerData, height = 360 }: DailyVolumeChartProps) {
   const [mode, setMode] = useState<VolumeMode>("bar")
+  // Tracker snapshots. App bands only.
+  const outages = useOutageBands("tracker")
   const hasData = trackerData.some((t) => t.snapshots.length > 1)
 
   if (!hasData) {
@@ -529,7 +538,7 @@ function DailyVolumeChart({ trackerData, height = 360 }: DailyVolumeChartProps) 
     )
   }
 
-  const option =
+  const baseOption =
     mode === "river"
       ? buildRiverOption(trackerData)
       : mode === "area"
@@ -537,6 +546,19 @@ function DailyVolumeChart({ trackerData, height = 360 }: DailyVolumeChartProps) 
         : mode === "sums"
           ? buildSumsOption(trackerData)
           : buildDailyVolumeOption(trackerData)
+
+  // River view is a themeRiver on a singleAxis with no cartesian x-axis for
+  // markArea, so it gets no band series (rather than an empty one). Safe to omit
+  // entirely here because `key={mode}` remounts the chart on every mode change,
+  // clearing any merge-mode leftovers.
+  const bandable = mode !== "river"
+  const option = bandable
+    ? appendOutageBandSeries(
+        baseOption,
+        outages,
+        polledAtRange(trackerData.flatMap((t) => t.snapshots))
+      )
+    : baseOption
 
   return (
     <div className="flex flex-col gap-3">
@@ -554,6 +576,12 @@ function DailyVolumeChart({ trackerData, height = 360 }: DailyVolumeChartProps) 
         />
       </div>
       <ChartECharts key={mode} option={option} style={{ height, width: "100%" }} />
+      {bandable && (
+        <OutageBandLegend
+          bands={outages}
+          range={polledAtRange(trackerData.flatMap((t) => t.snapshots))}
+        />
+      )}
     </div>
   )
 }

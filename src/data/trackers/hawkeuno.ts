@@ -8,12 +8,11 @@ export const hawkeuno: TrackerRegistryEntry = {
   name: "HAWKE-UNO",
   abbreviation: "HU",
   url: "https://hawke.uno",
-  description:
-    "General private tracker powered by UNIT3D. Unsupported — no users API endpoint available.",
+  description: "General private tracker running its own platform (not UNIT3D).",
 
   // ── Platform & API ──────────────────────────────────────────────────
-  platform: "unit3d",
-  apiPath: "/api/user",
+  platform: "hawke",
+  apiPath: "/api/profile",
 
   // ── Content ─────────────────────────────────────────────────────────
   specialty: "General",
@@ -27,6 +26,7 @@ export const hawkeuno: TrackerRegistryEntry = {
   // ── External Links ──────────────────────────────────────────────────
   trackerHubSlug: "hawke-uno",
   statusPageUrl: "",
+  announceHosts: ["hawke.uno"],
 
   // ── Community ───────────────────────────────────────────────────────
   userClasses: [],
@@ -46,7 +46,7 @@ export const hawkeuno: TrackerRegistryEntry = {
   warningNote: "",
 
   // ── Flags ───────────────────────────────────────────────────────────
-  draft: true,
+  draft: false,
   supportsTransitPapers: false,
   profileUrlPattern: "",
 }

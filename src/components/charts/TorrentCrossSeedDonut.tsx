@@ -1,7 +1,8 @@
 // src/components/charts/TorrentCrossSeedDonut.tsx
 "use client"
 
-import { formatCount } from "@/lib/formatters"
+import { getComplementaryColor, hexToRgba } from "@/lib/color-utils"
+import { formatCount, formatPercent } from "@/lib/formatters"
 import { ChartECharts } from "./lib/ChartECharts"
 import { ChartEmptyState } from "./lib/ChartEmptyState"
 import { buildDonutShell } from "./lib/chart-helpers"
@@ -20,11 +21,9 @@ function TorrentCrossSeedDonut({ crossSeeded, unique, accentColor }: TorrentCros
     return <ChartEmptyState height={300} message="No cross-seed data available" />
   }
 
-  // Non-cross-seeded slice: neutral gray reads as "the rest" rather than a
-  // hue-rotated complement of the tracker color.
-  const secondaryColor = CHART_THEME.chartFallback
+  const secondaryColor = getComplementaryColor(accentColor)
 
-  const crossPct = total > 0 ? ((crossSeeded / total) * 100).toFixed(1) : "0"
+  const crossPct = formatPercent(total > 0 ? (crossSeeded / total) * 100 : 0)
 
   const option = {
     backgroundColor: "transparent",
@@ -32,8 +31,8 @@ function TorrentCrossSeedDonut({ crossSeeded, unique, accentColor }: TorrentCros
       borderColor: accentColor,
       formatter: (params: unknown) => {
         const p = params as { name: string; value: number; color: string }
-        const pct = total > 0 ? ((p.value / total) * 100).toFixed(1) : "0"
-        return `<span style="color:${p.color};">●</span> <b>${escHtml(p.name)}</b><br/>${formatCount(p.value)} torrents · ${pct}%`
+        const pct = formatPercent(total > 0 ? (p.value / total) * 100 : 0)
+        return `<span style="color:${p.color};">●</span> <b>${escHtml(p.name)}</b><br/>${formatCount(p.value)} torrents · ${pct}`
       },
     }),
     graphic: [
@@ -42,7 +41,7 @@ function TorrentCrossSeedDonut({ crossSeeded, unique, accentColor }: TorrentCros
         left: "center",
         top: "38%",
         style: {
-          text: `${crossPct}%`,
+          text: crossPct,
           fill: CHART_THEME.textPrimary,
           fontSize: 24,
           fontWeight: "bold",
@@ -69,7 +68,7 @@ function TorrentCrossSeedDonut({ crossSeeded, unique, accentColor }: TorrentCros
         label: { show: false },
         emphasis: {
           label: { show: false },
-          scaleSize: 4,
+          itemStyle: { shadowBlur: 12, shadowColor: hexToRgba(accentColor, 0.5) },
         },
         data: [
           {

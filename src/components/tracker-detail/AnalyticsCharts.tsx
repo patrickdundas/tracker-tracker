@@ -7,7 +7,7 @@ import { UploadDownloadChart } from "@/components/charts/UploadDownloadChart"
 import { UploadPolarChart } from "@/components/charts/UploadPolarChart"
 import { DayRangeSidebar } from "@/components/dashboard/DayRangeSidebar"
 import { Card } from "@/components/ui/Card"
-import { formatBytesFromString } from "@/lib/formatters"
+import { formatBytesFromString, formatOrdinal } from "@/lib/formatters"
 import type { DayRange, DeltaDisplay, GazellePlatformMeta, Snapshot } from "@/types/api"
 
 interface AnalyticsChartsProps {
@@ -19,7 +19,8 @@ interface AnalyticsChartsProps {
   onDaysChange: (d: DayRange) => void
   delta: DeltaDisplay
   gazelleMeta: GazellePlatformMeta | null
-  minimumRatio?: number
+  requiredRatio: number | null
+  bonusName?: string
 }
 
 export function AnalyticsCharts({
@@ -31,7 +32,8 @@ export function AnalyticsCharts({
   onDaysChange,
   delta,
   gazelleMeta,
-  minimumRatio,
+  requiredRatio,
+  bonusName,
 }: AnalyticsChartsProps) {
   const candlestickData = [{ name: trackerName, color: tc, snapshots }]
   return (
@@ -58,7 +60,7 @@ export function AnalyticsCharts({
             metric="ratio"
             snapshots={snapshots}
             accentColor={tc}
-            baselineValue={minimumRatio}
+            baselineValue={requiredRatio ?? undefined}
           />
         </Card>
 
@@ -72,14 +74,19 @@ export function AnalyticsCharts({
           <BufferCandlestickChart trackerData={candlestickData} height={320} />
         </Card>
 
-        {/* Seedbonus / Gold */}
+        {/* Seedbonus */}
         <Card
           lazy
-          title={platformType === "ggn" ? "Gold" : "Seedbonus"}
+          title={bonusName ?? "Seedbonus"}
           trackerColor={tc}
           className="flex flex-col gap-4"
         >
-          <MetricChart metric="seedbonus" snapshots={snapshots} accentColor={tc} />
+          <MetricChart
+            metric="seedbonus"
+            snapshots={snapshots}
+            accentColor={tc}
+            bonusName={bonusName}
+          />
         </Card>
 
         {/* GGn Share Score chart */}
@@ -100,7 +107,8 @@ export function AnalyticsCharts({
         {gazelleMeta?.ranks && (
           <Card lazy title="Percentile Ranks" trackerColor={tc} className="flex flex-col gap-4">
             <p className="text-xs font-mono text-tertiary">
-              Your standing relative to all users — {gazelleMeta.ranks.overall}th percentile overall
+              Your standing relative to all users, {formatOrdinal(gazelleMeta.ranks.overall)}{" "}
+              percentile overall
             </p>
             <PercentileRadarChart ranks={gazelleMeta.ranks} accentColor={tc} />
           </Card>

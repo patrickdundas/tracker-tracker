@@ -3,6 +3,7 @@
 "use client"
 
 import clsx from "clsx"
+import { formatPercent } from "@/lib/formatters"
 
 type ProgressBarSize = "sm" | "md" | "lg"
 
@@ -46,6 +47,7 @@ function ProgressBar({
         style={{
           width: `${clamped}%`,
           backgroundColor: resolvedColor,
+          filter: clamped > 0 ? `drop-shadow(0 0 8px ${resolvedColor}60)` : undefined,
         }}
         role="progressbar"
         aria-valuenow={clamped}
@@ -54,7 +56,7 @@ function ProgressBar({
       >
         {showLabel && size === "lg" && clamped > 10 && (
           <span className="absolute inset-0 flex items-center justify-center text-4xs font-mono font-semibold text-white/80">
-            {Math.round(clamped)}%
+            {formatPercent(clamped)}
           </span>
         )}
       </div>

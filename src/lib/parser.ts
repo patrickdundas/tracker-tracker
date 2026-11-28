@@ -1,6 +1,6 @@
 // src/lib/parser.ts
 //
-// Functions: parseBytes, formatBytes
+// Functions: parseBytes, parseSignedBytes
 
 const BINARY_UNITS: Record<string, bigint> = {
   B: BigInt(1),
@@ -8,6 +8,7 @@ const BINARY_UNITS: Record<string, bigint> = {
   MiB: BigInt(1024 ** 2),
   GiB: BigInt(1024 ** 3),
   TiB: BigInt(2) ** BigInt(40),
+  PiB: BigInt(2) ** BigInt(50),
 }
 
 const DECIMAL_UNITS: Record<string, bigint> = {
@@ -15,6 +16,7 @@ const DECIMAL_UNITS: Record<string, bigint> = {
   MB: BigInt(1000 ** 2),
   GB: BigInt(1000 ** 3),
   TB: BigInt(1000 ** 4),
+  PB: BigInt(1000) ** BigInt(5),
 }
 
 /**
@@ -51,30 +53,8 @@ function multiplyDecimalStringByBigInt(valueStr: string, multiplier: bigint): bi
   return quotient
 }
 
-export function parseBytes(formatted: string | number): bigint {
-  // UNIT3D is not consistent about this across deployments. Seed Pool and
-  // DarkPeers return a formatted string ("1.5 TiB"); Blutopia returns a bare
-  // JSON number of raw bytes (uploaded: 53687091200). Before this branch the
-  // adapter crashed on the second shape with "formatted.trim is not a
-  // function", which surfaces to the user as an unhelpful "tracker test
-  // failed" that looks like a bad API key.
-  if (typeof formatted === "number") {
-    if (!Number.isFinite(formatted)) return 0n
-    if (formatted < 0) {
-      throw new Error(`Negative byte values are not allowed: "${formatted}"`)
-    }
-    // Truncate rather than round: a fractional byte count is not meaningful,
-    // and BigInt() throws on a non-integral Number.
-    return BigInt(Math.trunc(formatted))
-  }
-
+export function parseBytes(formatted: string): bigint {
   const trimmed = formatted.trim()
-
-  // Handle infinity/unlimited buffer values from some trackers (e.g. Zenith)
-  const lowerTrimmed = trimmed.toLowerCase()
-  if (trimmed === "∞" || lowerTrimmed === "inf" || trimmed === "-∞" || lowerTrimmed === "-inf") {
-    return 0n
-  }
 
   const match = trimmed.match(/^([\d.]+)\s*([A-Za-z]+)$/)
   if (!match) {
@@ -103,30 +83,19 @@ export function parseBytes(formatted: string | number): bigint {
   throw new Error(`Unknown unit: "${unit}"`)
 }
 
-const FORMAT_THRESHOLDS: Array<{
-  unit: string
-  threshold: bigint
-  divisor: number
-}> = [
-  {
-    unit: "TiB",
-    threshold: BigInt(2) ** BigInt(40),
-    divisor: Number(BigInt(2) ** BigInt(40)),
-  },
-  { unit: "GiB", threshold: BigInt(1024 ** 3), divisor: 1024 ** 3 },
-  { unit: "MiB", threshold: BigInt(1024 ** 2), divisor: 1024 ** 2 },
-  { unit: "KiB", threshold: BigInt(1024), divisor: 1024 },
-]
-
-export function formatBytes(bytes: bigint): string {
-  if (bytes === BigInt(0)) return "0 B"
-
-  for (const { unit, threshold, divisor } of FORMAT_THRESHOLDS) {
-    if (bytes >= threshold) {
-      const value = Number(bytes) / divisor
-      return `${value.toFixed(2)} ${unit}`
-    }
+/**
+ * Parses a formatted byte string with leading minus allowed.
+ *
+ * For buffer only. Buffer is signed on a private tracker; parseBytes throws on
+ * negatives by design to preserve data integrity. This ensures a deficit account
+ * records a snapshot. Other callers must use parseBytes for its strictness. When
+ * a tracker clamps the buffer display (reporting "0 B" for a deficit), we
+ * cannot recover that data. This function preserves the sign if sent.
+ */
+export function parseSignedBytes(formatted: string): bigint {
+  const trimmed = formatted.trim()
+  if (trimmed.startsWith("-")) {
+    return -parseBytes(trimmed.slice(1))
   }
-
-  return `${bytes} B`
+  return parseBytes(trimmed)
 }

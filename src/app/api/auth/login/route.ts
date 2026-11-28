@@ -6,7 +6,7 @@ import { NextResponse } from "next/server"
 import { parseJsonBody } from "@/lib/api-helpers"
 import { createPendingToken, createSession, verifyPassword } from "@/lib/auth"
 import { extractClientIp } from "@/lib/client-ip"
-import { deriveKey } from "@/lib/crypto"
+import { deriveKey, masterKeyFingerprint } from "@/lib/crypto"
 import { db } from "@/lib/db"
 import { appSettings } from "@/lib/db/schema"
 import { errMsg } from "@/lib/error-utils"
@@ -43,9 +43,9 @@ export async function POST(request: Request) {
       typeof username === "string" && username.toLowerCase() === settings.username.toLowerCase()
   }
 
-  // Run Argon2 + scrypt in parallel — both depend only on password + settings, not each other.
+  // Run Argon2 + scrypt in parallel. Both depend only on password + settings, not each other.
   // Argon2 always runs to normalize timing (prevents username oracle).
-  // scrypt runs even on failure — improves timing normalization and is acceptable
+  // scrypt runs even on failure, which improves timing normalization and is acceptable
   // for a single-user app with rate limiting.
   let passwordOk: boolean
   let key: Buffer
@@ -60,7 +60,7 @@ export async function POST(request: Request) {
       "Crypto operation failed during login"
     )
     return NextResponse.json(
-      { error: "Login system error. Contact administrator." },
+      { error: "Login failed on the server. Check the server logs" },
       { status: 500 }
     )
   }
@@ -71,13 +71,15 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Invalid credentials" }, { status: 401 })
   }
   const keyHex = key.toString("hex")
+  // From the same row that just verified the password and derived the key.
+  const fingerprint = masterKeyFingerprint(settings.passwordHash, settings.encryptionSalt)
 
   // If TOTP is enrolled, return a pending token instead of a full session.
-  // Don't reset the counter yet — TOTP verification is still pending.
+  // Don't reset the counter yet, because TOTP verification is still pending.
   if (settings.totpSecret) {
     log.info({ event: "login_totp_pending", ip: clientIp }, "Password verified, awaiting TOTP")
     try {
-      const pendingToken = await createPendingToken(keyHex)
+      const pendingToken = await createPendingToken(keyHex, fingerprint)
       return NextResponse.json({ requiresTotp: true, pendingToken })
     } catch (err) {
       log.error(
@@ -91,10 +93,10 @@ export async function POST(request: Request) {
     }
   }
 
-  // No TOTP — login fully successful, reset failed attempts
+  // No TOTP, so login is fully successful; reset failed attempts
   await resetFailedAttempts(settings.id)
   try {
-    await createSession(keyHex, settings.sessionTimeoutMinutes)
+    await createSession(keyHex, fingerprint, settings.sessionTimeoutMinutes)
     await persistSchedulerKey(key, settings.id)
     startScheduler(key)
   } catch (err) {

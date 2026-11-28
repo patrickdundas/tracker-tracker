@@ -128,7 +128,7 @@ export function EventsSection() {
           .replace("T", " ")
           .replace(/\.\d{3}Z$/, "")
         const parts = [`[${ts}]`, `[${e.level}]`, `[${e.category}]`, e.title]
-        if (e.detail) parts.push(`— ${e.detail}`)
+        if (e.detail) parts.push(`- ${e.detail}`)
         return parts.join(" ")
       })
       .join("\n")
@@ -182,7 +182,7 @@ export function EventsSection() {
         <DownloadButton
           url="/api/settings/logs/download"
           fallbackFilename={`tracker-tracker-${localDateStr()}.log`}
-          notFoundMessage="Log file not available (file logging is only active in Docker)"
+          notFoundMessage="Log file not found."
           onError={setDownloadError}
         />
         <Button
@@ -249,7 +249,7 @@ export function EventsSection() {
       {/* ── Clear confirmation ───────────────────────────────────── */}
       {clearConfirm && (
         <ConfirmAction
-          message="Truncate log file? DB events are not affected."
+          message="Clear the log file? Events stored in the database are not affected."
           confirmLabel="Confirm"
           confirmingLabel="Clearing…"
           confirming={clearLoading}
@@ -326,7 +326,7 @@ export function EventsSection() {
                         </span>
                         <span className="text-secondary shrink-0">{event.title}</span>
                         {hasDetail && !isExpanded && !hasBatch && (
-                          <span className="text-tertiary truncate">— {event.detail}</span>
+                          <span className="text-tertiary truncate">· {event.detail}</span>
                         )}
                       </div>
                       {isExpanded && !hasBatch && event.detail && (

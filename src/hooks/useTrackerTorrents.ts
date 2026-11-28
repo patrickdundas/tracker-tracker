@@ -6,12 +6,20 @@ import { useMemo } from "react"
 import type { TrackerRules } from "@/data/tracker-registry"
 import { usePollingIntervals } from "@/hooks/usePollingIntervals"
 import type { TorrentRaw } from "@/lib/fleet"
+import type { TagGroupBreakdown } from "@/lib/fleet-aggregation"
+import {
+  isSatisfied,
+  resolveSatisfaction,
+  type SatisfactionRequirement,
+  satisfactionProgress,
+} from "@/lib/satisfaction"
 import {
   type AggregatedTorrentsResponse,
   type CategoryStats,
   LEECHING_STATES,
   parseTorrentTags,
   SEEDING_STATES,
+  torrentRatioValue,
 } from "@/lib/torrent-utils"
 import type { QbitmanageTagConfig, TagGroup } from "@/types/api"
 
@@ -31,12 +39,6 @@ interface UseTrackerTorrentsParams {
   } | null
   /** When false, disables the 5s active torrent poll (i.e. tab not visible). */
   isActive?: boolean
-}
-
-interface TagGroupBreakdown {
-  group: TagGroup
-  memberCounts: { label: string; count: number; color: string | null }[]
-  unmatchedCount: number
 }
 
 interface QbitmanageBreakdownItem {
@@ -62,6 +64,9 @@ interface TrackerTorrentsData {
   totalUpSpeed: number
   totalSize: number
   crossSeeded: TorrentRaw[]
+  /** The resolved per-torrent rule, or null when this tracker states none. */
+  requirement: SatisfactionRequirement | null
+  /** Kept for the seed-time chart marker; null when seed time is not required. */
   requiredSeedSeconds: number | null
   unsatisfiedTorrents: TorrentRaw[]
   unsatisfiedSorted: TorrentRaw[]
@@ -76,7 +81,7 @@ interface TrackerTorrentsData {
 }
 
 // ---------------------------------------------------------------------------
-// SessionStorage cache (Phase 0 — instant restore on page refresh)
+// SessionStorage cache (Phase 0: instant restore on page refresh)
 // ---------------------------------------------------------------------------
 
 function loadSessionCache(trackerId: number): AggregatedTorrentsResponse | undefined {
@@ -101,19 +106,20 @@ function saveSessionCache(trackerId: number, data: AggregatedTorrentsResponse) {
 // Hook
 // ---------------------------------------------------------------------------
 
+// `qbtTag` is not destructured: trackers now resolve by announce URL server-side,
+// so the hook doesn't need it. It stays on params because callers pass it and
+// the tab uses it for empty-state copy.
 function useTrackerTorrents({
   trackerId,
-  qbtTag,
   rules,
   tagGroups,
   trackerSeedingCount,
   qbitmanageConfig,
   isActive = true,
 }: UseTrackerTorrentsParams): TrackerTorrentsData {
-  const enabled = !!qbtTag
   const intervals = usePollingIntervals()
 
-  // forces an immediate background refetch from the DB cache endpoint
+  // Fetch from the DB cache endpoint with instant restore from sessionStorage
   const cachedQuery = useQuery({
     queryKey: ["tracker-torrents-cached", trackerId] as const,
     queryFn: async ({ signal }) => {
@@ -126,23 +132,25 @@ function useTrackerTorrents({
       }
       return null
     },
-    enabled,
     staleTime: intervals.trackerRefetchMs,
     initialData: loadSessionCache(trackerId) ?? undefined,
     initialDataUpdatedAt: 0,
   })
 
-  // Phase 2: Live qBT torrent data (slow — overrides cached when ready)
+  // Phase 2: Live qBT torrent data (slow, overrides cached when ready)
   const liveQuery = useQuery({
     queryKey: ["tracker-torrents", trackerId] as const,
     queryFn: async ({ signal }) => {
       const res = await fetch(`/api/trackers/${trackerId}/torrents`, { signal })
       if (!res.ok) throw new Error(`Torrent fetch failed: ${res.status}`)
       const data = (await res.json()) as AggregatedTorrentsResponse
-      saveSessionCache(trackerId, data)
+      // Apply the same trust rule: only cache if complete (no client errors)
+      // or non-empty. An empty response with errors is incomplete, not a real answer.
+      if (data.torrents.length > 0 || data.clientErrors.length === 0) {
+        saveSessionCache(trackerId, data)
+      }
       return data
     },
-    enabled,
     staleTime: intervals.trackerRefetchMs,
   })
 
@@ -154,15 +162,30 @@ function useTrackerTorrents({
       if (!res.ok) return null
       return res.json() as Promise<AggregatedTorrentsResponse>
     },
-    enabled: enabled && liveQuery.isSuccess,
+    enabled: liveQuery.isSuccess,
     refetchInterval: isActive ? 5_000 : false,
   })
 
-  // Resolve the best available data source: live > cached > sessionStorage placeholder
-  const baseData = liveQuery.data ?? cachedQuery.data ?? null
-  const stale = !liveQuery.data && !!cachedQuery.data
-  const cachedAt = stale ? (cachedQuery.data?.cachedAt ?? null) : null
-  const loading = enabled && !baseData && (cachedQuery.isLoading || liveQuery.isLoading)
+  // Resolve the best available data source.
+  //
+  // Live wins when trustworthy. It's untrustworthy when empty and incomplete.
+  // fetchAndMergeTorrents races each client for 5s. One slow or offline client
+  // produces zero torrents. Taking that literally blanked cache on a hiccup.
+  //
+  // An empty result with no client errors is the opposite: all answered, none
+  // holds this tracker's torrents. That is an answer, not a symptom. Without
+  // this rule, a tracker with no torrents would show stale cache forever. Also,
+  // a tag or announce mismatch would stay hidden.
+  const live = liveQuery.data ?? null
+  const cached = cachedQuery.data ?? null
+  const liveTrustworthy =
+    live !== null && (live.torrents.length > 0 || live.clientErrors.length === 0)
+  const usingCache = !liveTrustworthy && cached !== null && cached.torrents.length > 0
+
+  const baseData = usingCache ? cached : (live ?? cached)
+  const stale = usingCache
+  const cachedAt = usingCache ? (cached.cachedAt ?? null) : null
+  const loading = !baseData && (cachedQuery.isLoading || liveQuery.isLoading)
 
   // Merge active speeds into the base torrent list
   const torrents = useMemo(() => {
@@ -205,10 +228,10 @@ function useTrackerTorrents({
 
   const torrentError = useMemo(() => {
     if (liveQuery.data?.clientErrors?.length) {
-      return `Partial data — some clients failed: ${liveQuery.data.clientErrors.join("; ")}`
+      return `Partial data, some clients failed: ${liveQuery.data.clientErrors.join("; ")}`
     }
     if (liveQuery.error && !cachedQuery.data) {
-      return "Client offline — no cached data available"
+      return "Client offline, no cached data available"
     }
     return null
   }, [liveQuery.data, liveQuery.error, cachedQuery.data])
@@ -216,7 +239,9 @@ function useTrackerTorrents({
   const derived = useMemo(() => {
     const seedingTorrents = torrents.filter((t) => SEEDING_STATES.has(t.state))
     const leechingTorrents = torrents.filter((t) => LEECHING_STATES.has(t.state))
-    const activelySeedingTorrents = torrents.filter((t) => t.state === "uploading")
+    const activelySeedingTorrents = torrents.filter(
+      (t) => SEEDING_STATES.has(t.state) && t.uploadSpeed > 0
+    )
     const activelyDownloading = torrents.filter(
       (t) => LEECHING_STATES.has(t.state) && t.downloadSpeed > 0
     )
@@ -232,14 +257,19 @@ function useTrackerTorrents({
       return tags.some((tag) => csTagSet.has(tag))
     })
 
-    const requiredSeedSeconds =
-      rules?.seedTimeHours != null && rules.seedTimeHours > 0 ? rules.seedTimeHours * 3600 : null
-    const unsatisfiedTorrents = requiredSeedSeconds
-      ? torrents.filter((t) => t.seedingTime < requiredSeedSeconds)
+    // Satisfaction is no longer seed time alone. A tracker that states an
+    // either/or — TorrentLeech's "two ways for you to give back" — has torrents
+    // that are done at 1:1 with no seed time on the clock, and a rule that
+    // ignores ratio keeps them forever. See @/lib/satisfaction for why ratio
+    // only counts for entries that declare a mode.
+    const requirement = resolveSatisfaction(rules)
+    const requiredSeedSeconds = requirement?.requiredSeedSeconds ?? null
+    const unsatisfiedTorrents = requirement
+      ? torrents.filter((t) => !isSatisfied(t, requirement))
       : []
-    const unsatisfiedCount = requiredSeedSeconds ? unsatisfiedTorrents.length : null
+    const unsatisfiedCount = requirement ? unsatisfiedTorrents.length : null
 
-    const hnrRiskCount = requiredSeedSeconds
+    const hnrRiskCount = requirement
       ? unsatisfiedTorrents.filter(
           (t) => !SEEDING_STATES.has(t.state) && !LEECHING_STATES.has(t.state)
         ).length
@@ -257,14 +287,21 @@ function useTrackerTorrents({
     }
 
     const categoryStats: CategoryStats[] = [...categoryMap.entries()]
-      .map(([name, items]) => ({
-        name,
-        count: items.length,
-        totalSize: items.reduce((s, t) => s + t.size, 0),
-        avgRatio: items.reduce((s, t) => s + t.ratio, 0) / items.length,
-        avgSeedTime: items.reduce((s, t) => s + t.seedingTime, 0) / items.length,
-        avgSwarmSeeds: items.reduce((s, t) => s + t.swarmSeeders, 0) / items.length,
-      }))
+      .map(([name, items]) => {
+        // Neither an infinite ratio nor a bad negative has a value to average, as in
+        // fleet-aggregation's per-tracker average.
+        const ratios = items
+          .map((t) => torrentRatioValue(t.ratio))
+          .filter((r) => Number.isFinite(r) && r >= 0)
+        return {
+          name,
+          count: items.length,
+          totalSize: items.reduce((s, t) => s + t.size, 0),
+          avgRatio: ratios.length ? ratios.reduce((s, r) => s + r, 0) / ratios.length : 0,
+          avgSeedTime: items.reduce((s, t) => s + t.seedingTime, 0) / items.length,
+          avgSwarmSeeds: items.reduce((s, t) => s + t.swarmSeeders, 0) / items.length,
+        }
+      })
       .sort((a, b) => b.count - a.count)
 
     const topBySeeding = [...seedingTorrents]
@@ -276,8 +313,13 @@ function useTrackerTorrents({
       .sort((a, b) => a.addedAt - b.addedAt)
       .slice(0, 10)
 
-    const unsatisfiedSorted = requiredSeedSeconds
-      ? [...unsatisfiedTorrents].sort((a, b) => b.seedingTime - a.seedingTime)
+    // Closest to satisfied first. Sorting on seed time alone put a torrent at
+    // 0.99 ratio — one that could be released within the hour — below one with
+    // days of seeding and no chance of clearing on ratio.
+    const unsatisfiedSorted = requirement
+      ? [...unsatisfiedTorrents].sort(
+          (a, b) => satisfactionProgress(b, requirement) - satisfactionProgress(a, requirement)
+        )
       : []
 
     const torrentTagSets = torrents.map((t) => new Set(parseTorrentTags(t.tags, false)))
@@ -327,6 +369,7 @@ function useTrackerTorrents({
       totalUpSpeed,
       totalSize,
       crossSeeded,
+      requirement,
       requiredSeedSeconds,
       unsatisfiedTorrents,
       unsatisfiedSorted,
@@ -354,10 +397,5 @@ function useTrackerTorrents({
   }
 }
 
-export type {
-  QbitmanageBreakdownItem,
-  TagGroupBreakdown,
-  TrackerTorrentsData,
-  UseTrackerTorrentsParams,
-}
+export type { QbitmanageBreakdownItem, TrackerTorrentsData, UseTrackerTorrentsParams }
 export { useTrackerTorrents }

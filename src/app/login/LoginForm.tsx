@@ -4,11 +4,18 @@
 import Image from "next/image"
 import { useRouter } from "next/navigation"
 import { type SubmitEvent, useState } from "react"
-import { Button, Card, Input } from "@/components/ui"
+import { USERNAME_PROMPT_SKIP_KEY } from "@/components/auth/UsernamePromptDialog"
+import { Button, Card, Input, Notice } from "@/components/ui"
 
 type LoginStep = "password" | "totp"
 
-export function LoginForm({ hasUsername }: { hasUsername: boolean }) {
+export function LoginForm({
+  hasUsername,
+  notice,
+}: {
+  hasUsername: boolean
+  notice: string | null
+}) {
   const router = useRouter()
   const [step, setStep] = useState<LoginStep>("password")
   const [username, setUsername] = useState("")
@@ -24,6 +31,16 @@ export function LoginForm({ hasUsername }: { hasUsername: boolean }) {
     e.preventDefault()
     setError(null)
     setIsSubmitting(true)
+
+    // A sign-in starts a new session, and "Skip for now" only ever meant "for
+    // this session". So clear the suppressor here. Cleared on the attempt
+    // rather than on success: a failed attempt leaves no session, so nothing can
+    // read the flag until a later attempt succeeds anyway.
+    try {
+      sessionStorage.removeItem(USERNAME_PROMPT_SKIP_KEY)
+    } catch {
+      // Storage unavailable. The prompt was never suppressed to begin with.
+    }
 
     try {
       const payload: Record<string, string> = { password }
@@ -52,7 +69,7 @@ export function LoginForm({ hasUsername }: { hasUsername: boolean }) {
 
       router.push("/")
     } catch {
-      setError("An unexpected error occurred. Please try again.")
+      setError("Couldn't reach the server. Try again.")
       setIsSubmitting(false)
     }
   }
@@ -86,7 +103,7 @@ export function LoginForm({ hasUsername }: { hasUsername: boolean }) {
 
       router.push("/")
     } catch {
-      setError("An unexpected error occurred. Please try again.")
+      setError("Couldn't reach the server. Try again.")
       setIsSubmitting(false)
     }
   }
@@ -107,7 +124,7 @@ export function LoginForm({ hasUsername }: { hasUsername: boolean }) {
           <Image
             src="/img/trackerTracker_logo.svg"
             alt="Tracker Tracker"
-            width={160}
+            width={132}
             height={40}
             className="mx-auto"
             style={{ height: 40, width: "auto" }}
@@ -123,6 +140,8 @@ export function LoginForm({ hasUsername }: { hasUsername: boolean }) {
         <Card elevation="elevated" className="p-6">
           {step === "password" && (
             <form onSubmit={handlePasswordSubmit} className="flex flex-col gap-5">
+              <Notice variant="warn" box message={notice} />
+
               {hasUsername && (
                 <Input
                   label="Username"
@@ -137,7 +156,7 @@ export function LoginForm({ hasUsername }: { hasUsername: boolean }) {
               )}
 
               <Input
-                label="Master Password"
+                label="Password"
                 type="password"
                 autoComplete="current-password"
                 placeholder="Enter your password"

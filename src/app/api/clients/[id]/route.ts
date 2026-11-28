@@ -8,16 +8,21 @@ import {
   parseJsonBody,
   parseRouteId,
   type RouteContext,
+  validateAuthMethod,
+  validateAuthMethodForType,
+  validateClientHost,
   validateIntRange,
   validateMaxLength,
   validatePort,
+  validateUrlPath,
 } from "@/lib/api-helpers"
 import { encrypt } from "@/lib/crypto"
-import { sanitizeHost } from "@/lib/data-transforms"
+import { sanitizeHost, stripTrailingSlash } from "@/lib/data-transforms"
 import { db } from "@/lib/db"
 import { downloadClients } from "@/lib/db/schema"
-import { VALID_CLIENT_TYPES } from "@/lib/download-clients"
+import { type AuthMethod, CLIENT_CONNECTION_COLUMNS, disposeClient } from "@/lib/download-clients"
 import { errMsg } from "@/lib/error-utils"
+import { clearFailureLogKeysForClient } from "@/lib/failure-log-gate"
 import {
   CLIENT_POLL_INTERVAL_MAX,
   CLIENT_POLL_INTERVAL_MIN,
@@ -40,9 +45,14 @@ export async function PATCH(request: Request, props: RouteContext) {
   const body = await parseJsonBody(request)
   if (body instanceof NextResponse) return body
 
-  // Existence check before applying any updates
+  // Existence check before applying any updates. The connection columns are
+  // what an address change below has to clear the scheduler's caches under.
   const [existing] = await db
-    .select({ id: downloadClients.id })
+    .select({
+      ...CLIENT_CONNECTION_COLUMNS,
+      type: downloadClients.type,
+      crossSeedTags: downloadClients.crossSeedTags,
+    })
     .from(downloadClients)
     .where(eq(downloadClients.id, clientId))
     .limit(1)
@@ -52,7 +62,7 @@ export async function PATCH(request: Request, props: RouteContext) {
   }
 
   const updates: Record<string, unknown> = { updatedAt: new Date() }
-  // Decoded lazily — only computed when username or password update is present
+  // Decoded lazily, only when something needs the key
   let cachedKey: Buffer | null = null
   const getKey = () => {
     if (!cachedKey) cachedKey = decodeKey(auth)
@@ -72,14 +82,18 @@ export async function PATCH(request: Request, props: RouteContext) {
     if (!PROXY_HOST_PATTERN.test(sanitizedHost)) {
       return NextResponse.json({ error: "Invalid host format" }, { status: 400 })
     }
+    const clientHostErr = validateClientHost(sanitizedHost)
+    if (clientHostErr) return clientHostErr
     updates.host = sanitizedHost
   }
 
-  if (typeof body.type === "string") {
-    if (!(VALID_CLIENT_TYPES as readonly string[]).includes(body.type)) {
-      return NextResponse.json({ error: "Invalid client type" }, { status: 400 })
-    }
-    updates.type = body.type
+  // Fixed at creation: credentials and a URL path saved for one client type
+  // mean something else to another.
+  if (body.type !== undefined && body.type !== existing.type) {
+    return NextResponse.json(
+      { error: "A client's type can't be changed. Delete it and add a new one" },
+      { status: 400 }
+    )
   }
 
   if (typeof body.port === "number") {
@@ -126,16 +140,94 @@ export async function PATCH(request: Request, props: RouteContext) {
     updates.crossSeedTags = body.crossSeedTags
   }
 
-  if (typeof body.username === "string") {
-    const usernameErr = validateMaxLength(body.username, CREDENTIAL_MAX, "Username")
-    if (usernameErr) return usernameErr
-    updates.encryptedUsername = encrypt(body.username, getKey())
+  // ── Credentials ────────────────────────────────────────────────────────
+  //
+  // The auth mode and the secret it describes are always written together.
+  // Allowing them to move independently would let `{"authMethod":"apikey"}`
+  // alone re-label an existing password as an API key, and the next poll would
+  // put that password in an Authorization header. So: naming a mode requires
+  // supplying that mode's credential in the same request, and switching modes
+  // blanks the other mode's columns rather than leaving a secret at rest.
+  const hasUsername = typeof body.username === "string"
+  const hasPassword = typeof body.password === "string"
+  const hasApiKey = typeof body.apiKey === "string"
+
+  // Dispatched with a switch rather than an if/else chain on `===`: the mode is
+  // a discriminant, and the security audit reads `x === "password"` as a secret
+  // comparison regardless of what x is.
+  let credentialMode: AuthMethod | null = null
+  if (typeof body.authMethod === "string") {
+    const authMethodErr = validateAuthMethod(body.authMethod)
+    if (authMethodErr) return authMethodErr
+    credentialMode = body.authMethod as AuthMethod
+  } else if (hasApiKey && (hasUsername || hasPassword)) {
+    // Both modes' secrets with no mode named. Inferring one would silently
+    // discard the other, so make the caller say which they meant.
+    return NextResponse.json(
+      { error: "authMethod is required when sending both apiKey and username/password" },
+      { status: 400 }
+    )
+  } else if (hasApiKey) {
+    credentialMode = "apikey"
+  } else if (hasUsername || hasPassword) {
+    credentialMode = "password"
+  }
+  if (credentialMode) {
+    const typeErr = validateAuthMethodForType(existing.type, credentialMode)
+    if (typeErr) return typeErr
   }
 
-  if (typeof body.password === "string") {
-    const passwordErr = validateMaxLength(body.password, CREDENTIAL_MAX, "Password")
-    if (passwordErr) return passwordErr
-    updates.encryptedPassword = encrypt(body.password, getKey())
+  switch (credentialMode) {
+    case "apikey": {
+      if (!hasApiKey || !body.apiKey) {
+        return NextResponse.json(
+          { error: "apiKey is required when authMethod is apikey" },
+          { status: 400 }
+        )
+      }
+      const apiKeyErr = validateMaxLength(body.apiKey as string, CREDENTIAL_MAX, "API key")
+      if (apiKeyErr) return apiKeyErr
+
+      updates.authMethod = "apikey"
+      updates.encryptedApiKey = encrypt(body.apiKey as string, getKey())
+      updates.encryptedUsername = encrypt("", getKey())
+      updates.encryptedPassword = encrypt("", getKey())
+      break
+    }
+    case "password": {
+      // Blank is allowed (localhost bypass), absent is not, because switching back to
+      // password auth without saying what the password is would otherwise leave
+      // the client authenticating with whatever happened to be there before.
+      if (!hasUsername || !hasPassword) {
+        return NextResponse.json(
+          { error: "username and password are required when authMethod is password" },
+          { status: 400 }
+        )
+      }
+      const usernameErr = validateMaxLength(body.username as string, CREDENTIAL_MAX, "Username")
+      if (usernameErr) return usernameErr
+      const passwordErr = validateMaxLength(body.password as string, CREDENTIAL_MAX, "Password")
+      if (passwordErr) return passwordErr
+
+      updates.authMethod = "password"
+      updates.encryptedUsername = encrypt(body.username as string, getKey())
+      updates.encryptedPassword = encrypt(body.password as string, getKey())
+      updates.encryptedApiKey = ""
+      break
+    }
+    default:
+      // No credential field in the body, so leave every credential column alone.
+      break
+  }
+
+  // URL path is independent of auth mode. It is encrypted only when supplied,
+  // and omitting it leaves the stored ciphertext untouched.
+  if (typeof body.urlPath === "string") {
+    const trimmedUrlPath = body.urlPath.trim()
+    const urlPathErr = validateUrlPath(trimmedUrlPath)
+    if (urlPathErr) return urlPathErr
+    const storedUrlPath = stripTrailingSlash(trimmedUrlPath)
+    updates.encryptedUrlPath = storedUrlPath ? encrypt(storedUrlPath, getKey()) : ""
   }
 
   if (body.isDefault === true) {
@@ -151,7 +243,6 @@ export async function PATCH(request: Request, props: RouteContext) {
       }
       await tx.update(downloadClients).set(updates).where(eq(downloadClients.id, clientId))
     })
-    return NextResponse.json({ success: true })
   } catch (err) {
     log.error(
       { route: "PATCH /api/clients/[id]", clientId, error: errMsg(err) },
@@ -159,6 +250,15 @@ export async function PATCH(request: Request, props: RouteContext) {
     )
     return NextResponse.json({ error: "Failed to update download client" }, { status: 500 })
   }
+
+  // The scheduler caches a session, auth blocks and a torrent store under the
+  // client's URL, and a new address would strand them there. Best effort: a
+  // poll already in flight against the old URL can still re-create them.
+  const addressChanged = ["host", "port", "useSsl", "encryptedUrlPath"].some(
+    (column) => column in updates
+  )
+  if (addressChanged) disposeClient(existing, getKey())
+  return NextResponse.json({ success: true })
 }
 
 export async function DELETE(_request: Request, props: RouteContext) {
@@ -180,6 +280,10 @@ export async function DELETE(_request: Request, props: RouteContext) {
   }
 
   removeDownloadClientFromAccumulator(clientId)
+  // The heartbeat sweep would clear this within 5s, but doing it here closes
+  // the id-reuse window where a recreated client inherits the old one's outage
+  // state and has its genuine first failure suppressed.
+  clearFailureLogKeysForClient(clientId)
 
   await db.transaction(async (tx) => {
     await tx.delete(downloadClients).where(eq(downloadClients.id, clientId))
@@ -200,6 +304,7 @@ export async function DELETE(_request: Request, props: RouteContext) {
       }
     }
   })
+  disposeClient(target, decodeKey(auth))
 
   log.info({ route: "DELETE /api/clients/[id]", clientId }, "download client deleted")
   return NextResponse.json({ success: true })

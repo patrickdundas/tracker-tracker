@@ -44,7 +44,7 @@ export async function POST(request: Request) {
         log.error("Failed to decrypt stored backup password for manual export")
         return NextResponse.json(
           {
-            error: "Failed to decrypt backup password. Re-enter your backup password in settings.",
+            error: "Stored backup password can't be read. Enter it again in Settings",
           },
           { status: 500 }
         )
@@ -80,7 +80,10 @@ export async function POST(request: Request) {
       await writeFile(filePath, serialized, "utf8")
       log.info(`Manual backup saved: ${filePath} (${sizeBytes} bytes)`)
     } catch (fsErr) {
-      log.error(fsErr, "Failed to save manual backup to disk — browser download will still proceed")
+      log.error(
+        fsErr,
+        "Failed to save manual backup to disk, but the browser download will still proceed"
+      )
       filePath = null
     }
 
@@ -93,7 +96,7 @@ export async function POST(request: Request) {
     })
 
     if (filePath) {
-      // Saved to disk — return JSON success (no browser download)
+      // Saved to disk. Return JSON success (no browser download)
       return NextResponse.json({
         success: true,
         filename,
@@ -102,7 +105,7 @@ export async function POST(request: Request) {
       })
     }
 
-    // Disk write failed or no storage path — fall through to browser download
+    // Disk write failed or no storage path, so fall through to browser download
     return new Response(serialized, {
       headers: {
         "Content-Type": contentType,

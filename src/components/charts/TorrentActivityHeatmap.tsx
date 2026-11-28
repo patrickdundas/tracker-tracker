@@ -87,7 +87,8 @@ function buildHeatmapOption(
         label: { show: false },
         emphasis: {
           itemStyle: {
-            borderColor: accentColor,
+            shadowBlur: 10,
+            shadowColor: hexToRgba(accentColor, 0.4),
           },
         },
         itemStyle: {

@@ -6,6 +6,10 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { H2, H3, Paragraph } from "@typography"
 import { useCallback, useState } from "react"
+import {
+  SettingsSectionHeading,
+  settingsHeadingId,
+} from "@/components/settings/SettingsSectionHeading"
 import { Badge } from "@/components/ui/Badge"
 import { Button } from "@/components/ui/Button"
 import { Card } from "@/components/ui/Card"
@@ -24,7 +28,7 @@ import { useActionStatus } from "@/hooks/useActionStatus"
 import { useCrudCard } from "@/hooks/useCrudCard"
 import { DOCS } from "@/lib/constants"
 import { formatTimeAgo } from "@/lib/formatters"
-import type { NotificationTargetType } from "@/lib/notifications/types"
+import { NOTIFY_TOGGLE_KEYS, type NotificationTargetType } from "@/lib/notifications/types"
 import type { SafeNotificationTarget } from "@/types/api"
 
 type NotificationTarget = SafeNotificationTarget
@@ -51,25 +55,17 @@ interface NotificationCardProps {
   onRemove: (id: number) => void
 }
 
-/** Fields tracked for dirty detection (excludes transient fields). */
+/**
+ * Fields tracked for dirty detection (excludes transient fields). A toggle
+ * missing here is switched in the UI and left out of the PATCH body, so it
+ * reverts on the next load; the toggles come from the same list the PATCH
+ * route allows rather than a second copy that can fall behind it.
+ */
 const DRAFT_KEYS: (keyof NotificationTarget)[] = [
   "name",
   "type",
   "enabled",
-  "notifyRatioDrop",
-  "notifyHitAndRun",
-  "notifyTrackerDown",
-  "notifyBufferMilestone",
-  "notifyWarned",
-  "notifyRatioDanger",
-  "notifyZeroSeeding",
-  "notifyRankChange",
-  "notifyAnniversary",
-  "notifyBonusCap",
-  "notifyVipExpiring",
-  "notifyUnsatisfiedLimit",
-  "notifyActiveHnrs",
-  "notifyDownloadDisabled",
+  ...NOTIFY_TOGGLE_KEYS,
   "thresholds",
   "includeTrackerName",
   "scope",
@@ -141,7 +137,7 @@ function NotificationCard({ target, onSaved, onRemove }: NotificationCardProps) 
       setChangingConfig(false)
       setNewWebhookUrl("")
     } catch {
-      setConfigError("Network error — could not save webhook URL")
+      setConfigError("Network error. Could not save webhook URL")
     }
   }
 
@@ -353,38 +349,38 @@ function NotificationCard({ target, onSaved, onRemove }: NotificationCardProps) 
         />
 
         <Toggle
-          label="Bonus Points Capped"
+          label="Bonus points capped"
           checked={draft.notifyBonusCap}
           onChange={(v) => updateDraft({ notifyBonusCap: v })}
-          description="Alert when seedbonus hits the cap (i.e. 99,999 on MAM)"
+          description="Alert when bonus points hit the 99,999 cap (MAM)"
         />
 
         <Toggle
-          label="VIP Expiring Soon"
+          label="VIP expiring soon"
           checked={draft.notifyVipExpiring}
           onChange={(v) => updateDraft({ notifyVipExpiring: v })}
           description="Alert when VIP status is about to expire (MAM, AvistaZ network)"
         />
 
         <Toggle
-          label="Unsatisfied Limit Warning"
+          label="Unsatisfied limit warning"
           checked={draft.notifyUnsatisfiedLimit}
           onChange={(v) => updateDraft({ notifyUnsatisfiedLimit: v })}
           description="Alert when approaching the unsatisfied torrent limit"
         />
 
         <Toggle
-          label="Active Hit & Runs"
+          label="Inactive hit-and-runs"
           checked={draft.notifyActiveHnrs}
           onChange={(v) => updateDraft({ notifyActiveHnrs: v })}
-          description="Alert when inactive Hit & Runs are detected"
+          description="Alert when inactive hit-and-runs are detected"
         />
 
         <Toggle
-          label="Download Privileges Revoked"
+          label="Download privileges revoked"
           checked={draft.notifyDownloadDisabled}
           onChange={(v) => updateDraft({ notifyDownloadDisabled: v })}
-          description="Alert when an AvistaZ network tracker revokes download access"
+          description="Alert when a tracker revokes download access (AvistaZ network, DigitalCore.Club, HAWKE-UNO, C411)"
         />
       </div>
 
@@ -422,11 +418,11 @@ function NotificationCard({ target, onSaved, onRemove }: NotificationCardProps) 
           disabled={webhookStatus === "pending" || !target.hasConfig}
         >
           {webhookStatus === "pending"
-            ? "Sending..."
+            ? "Sending…"
             : webhookStatus === "success"
               ? "Sent"
               : webhookStatus === "failed"
-                ? "Failed — Retry"
+                ? "Failed. Retry"
                 : "Test Webhook"}
         </Button>
 
@@ -526,7 +522,7 @@ function AddNotificationForm({
           size="sm"
           onClick={handleSubmit}
           disabled={!canSubmit || saving}
-          text={saving ? "Creating..." : "Create Target"}
+          text={saving ? "Creating…" : "Create Target"}
         />
         <Button size="sm" variant="ghost" onClick={onCancel} text="Cancel" />
       </div>
@@ -590,14 +586,13 @@ function NotificationTargets() {
   }
 
   return (
-    <div className="flex flex-col gap-6">
-      <H2 className="flex items-center gap-2">
-        Webhooks
-        <InfoTip
-          content="Get alerts when something happens on your trackers."
-          docs={DOCS.WEBHOOKS}
-        />
-      </H2>
+    <section aria-labelledby={settingsHeadingId("webhooks")} className="flex flex-col gap-6">
+      <SettingsSectionHeading
+        id="webhooks"
+        title="Webhooks"
+        tooltip="Get alerts when something happens on your trackers."
+        docs={DOCS.WEBHOOKS}
+      />
       {targets.length === 0 && !showAddForm ? (
         <Card elevation="raised" className="flex flex-col items-center gap-4 py-10">
           <span className="text-2xl" aria-hidden="true">
@@ -640,7 +635,7 @@ function NotificationTargets() {
           )}
         </>
       )}
-    </div>
+    </section>
   )
 }
 

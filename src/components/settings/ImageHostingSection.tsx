@@ -9,28 +9,21 @@ import { DOCS } from "@/lib/constants"
 
 const IMAGE_HOSTS = [
   {
-    key: "ptpimg" as const,
-    label: "PTPImg",
-    field: "ptpimgApiKey",
-    description: "ptpimg.me — required by PTP, accepted by most trackers.",
-  },
-  {
     key: "oeimg" as const,
     label: "OnlyImage",
     field: "oeimgApiKey",
-    description: "onlyimage.org — used by OnlyEncodes and other trackers.",
+    description: "onlyimage.org, used by OnlyEncodes and other trackers.",
   },
   {
     key: "imgbb" as const,
     label: "ImgBB",
     field: "imgbbApiKey",
-    description: "imgbb.com — widely accepted free image host.",
+    description: "imgbb.com, a widely accepted free image host.",
   },
 ] as const
 
 interface ImageHostingSectionProps {
   initialHasKeys: {
-    ptpimg: boolean
     oeimg: boolean
     imgbb: boolean
   }
@@ -39,7 +32,6 @@ interface ImageHostingSectionProps {
 export function ImageHostingSection({ initialHasKeys }: ImageHostingSectionProps) {
   const [hasKeys, setHasKeys] = useState(initialHasKeys)
   const [values, setValues] = useState<Record<string, string>>({
-    ptpimgApiKey: "",
     oeimgApiKey: "",
     imgbbApiKey: "",
   })
@@ -47,7 +39,7 @@ export function ImageHostingSection({ initialHasKeys }: ImageHostingSectionProps
 
   const { saving, error, success, patch, clearSuccess } = usePatchSettings()
 
-  async function handleSave(field: string, hostKey: "ptpimg" | "oeimg" | "imgbb") {
+  async function handleSave(field: string, hostKey: "oeimg" | "imgbb") {
     clearSuccess()
     const result = await patch({ [field]: values[field] })
     if (result.ok) {
@@ -57,7 +49,7 @@ export function ImageHostingSection({ initialHasKeys }: ImageHostingSectionProps
     }
   }
 
-  async function handleClear(field: string, hostKey: "ptpimg" | "oeimg" | "imgbb") {
+  async function handleClear(field: string, hostKey: "oeimg" | "imgbb") {
     clearSuccess()
     const result = await patch({ [field]: null })
     if (result.ok) {
@@ -76,7 +68,7 @@ export function ImageHostingSection({ initialHasKeys }: ImageHostingSectionProps
       notice={{
         label: "Coming Soon",
         message:
-          "Image hosting is being set up independently. It will be integrated with Transit Papers and tracker screenshot uploads in a future update. For now, you can configure your API keys here so they're ready when the feature launches.",
+          "Image hosting is not connected to anything yet. It will be integrated with Transit Papers and tracker screenshot uploads in a future update. You can save your API keys now so they're ready.",
       }}
       cardClassName="flex flex-col gap-6"
     >

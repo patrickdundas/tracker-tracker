@@ -4,24 +4,26 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { TrackerRegistryEntry } from "@/data/tracker-registry"
 import type { Snapshot, TrackerSummary } from "@/types/api"
 
-// Mock findRegistryEntry so computeAlerts can look up registry entries by baseUrl
+// Mock the registry so computeAlerts is driven by the rules each test sets,
+// not by what the real registry happens to say about the fixture's tracker.
 vi.mock("@/data/tracker-registry", () => ({
-  findRegistryEntry: vi.fn(() => undefined),
+  registryEntryFor: vi.fn(() => undefined),
 }))
 
-import { findRegistryEntry } from "@/data/tracker-registry"
+import { registryEntryFor } from "@/data/tracker-registry"
 import {
+  ALERT_KEY_ID,
   computeAggregateStats,
   computeAlerts,
   computeSystemAlerts,
-  deleteAllDismissed,
   detectRankChanges,
   fetchDismissedKeys,
   postDismissAlert,
+  remapAlertKey,
 } from "@/lib/dashboard"
 import { getTrackerHealth } from "@/lib/tracker-status"
 
-const mockFindRegistryEntry = vi.mocked(findRegistryEntry)
+const mockRegistryEntryFor = vi.mocked(registryEntryFor)
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -32,7 +34,10 @@ function makeTracker(overrides: Partial<TrackerSummary> = {}): TrackerSummary {
     id: 1,
     name: "Aither",
     baseUrl: "https://aither.cc",
+    registrySlug: null,
     platformType: "unit3d",
+    linked: true,
+    duplicateOf: null,
     isActive: true,
     lastPolledAt: new Date().toISOString(),
     lastError: null,
@@ -43,6 +48,7 @@ function makeTracker(overrides: Partial<TrackerSummary> = {}): TrackerSummary {
     color: "#00d4ff",
     qbtTag: null,
     mouseholeUrl: null,
+    hasMouseholeToken: false,
     hideUnreadBadges: false,
     sortOrder: 0,
     joinedAt: null,
@@ -55,6 +61,7 @@ function makeTracker(overrides: Partial<TrackerSummary> = {}): TrackerSummary {
     createdAt: new Date().toISOString(),
     latestStats: {
       ratio: 2.5,
+      ratioIsInfinite: false,
       uploadedBytes: "1073741824", // 1 GiB
       downloadedBytes: "536870912", // 0.5 GiB
       seedingCount: 10,
@@ -92,13 +99,12 @@ function makeRegistryEntry(overrides: Partial<TrackerRegistryEntry> = {}): Track
   }
 }
 
-// Reset the findRegistryEntry mock before each test in computeAlerts suite
-
 const makeSnapshot = (overrides: Partial<Snapshot> = {}): Snapshot => ({
   polledAt: new Date().toISOString(),
   uploadedBytes: "1000",
   downloadedBytes: "500",
   ratio: 2.0,
+  ratioIsInfinite: false,
   bufferBytes: "500",
   seedbonus: null,
   seedingCount: 10,
@@ -135,6 +141,7 @@ describe("computeAggregateStats", () => {
         id: 1,
         latestStats: {
           ratio: 2.0,
+          ratioIsInfinite: false,
           uploadedBytes: "2000000000", // 2 GB
           downloadedBytes: "1000000000", // 1 GB
           seedingCount: 5,
@@ -154,6 +161,7 @@ describe("computeAggregateStats", () => {
         id: 2,
         latestStats: {
           ratio: 1.5,
+          ratioIsInfinite: false,
           uploadedBytes: "3000000000", // 3 GB
           downloadedBytes: "2000000000", // 2 GB
           seedingCount: 10,
@@ -184,6 +192,7 @@ describe("computeAggregateStats", () => {
         id: 1,
         latestStats: {
           ratio: 4.0,
+          ratioIsInfinite: false,
           uploadedBytes: "4000000000",
           downloadedBytes: "1000000000",
           seedingCount: 0,
@@ -203,6 +212,7 @@ describe("computeAggregateStats", () => {
         id: 2,
         latestStats: {
           ratio: 1.0,
+          ratioIsInfinite: false,
           uploadedBytes: "1000000000",
           downloadedBytes: "1000000000",
           seedingCount: 0,
@@ -229,6 +239,7 @@ describe("computeAggregateStats", () => {
       makeTracker({
         latestStats: {
           ratio: null,
+          ratioIsInfinite: false,
           uploadedBytes: "1000000000",
           downloadedBytes: "0",
           seedingCount: 0,
@@ -255,6 +266,7 @@ describe("computeAggregateStats", () => {
         id: 1,
         latestStats: {
           ratio: 2.0,
+          ratioIsInfinite: false,
           uploadedBytes: "1000000000",
           downloadedBytes: "500000000",
           seedingCount: 5,
@@ -287,6 +299,7 @@ describe("computeAggregateStats", () => {
       makeTracker({
         latestStats: {
           ratio: null,
+          ratioIsInfinite: false,
           uploadedBytes: null,
           downloadedBytes: null,
           seedingCount: 3,
@@ -315,6 +328,7 @@ describe("computeAggregateStats", () => {
       makeTracker({
         latestStats: {
           ratio: 1.0,
+          ratioIsInfinite: false,
           uploadedBytes: "500000000",
           downloadedBytes: "500000000",
           seedingCount: null,
@@ -340,6 +354,7 @@ describe("computeAggregateStats", () => {
     const t = makeTracker({
       latestStats: {
         ratio: 0.5,
+        ratioIsInfinite: false,
         uploadedBytes: "500",
         downloadedBytes: "1000",
         seedingCount: 0,
@@ -361,16 +376,70 @@ describe("computeAggregateStats", () => {
 })
 
 // ---------------------------------------------------------------------------
+// computeAggregateStats: hit & runs
+// ---------------------------------------------------------------------------
+
+describe("computeAggregateStats hit & runs", () => {
+  function withHitAndRuns(id: number, name: string, hitAndRuns: number | null): TrackerSummary {
+    const base = makeTracker({ id, name })
+    if (!base.latestStats) throw new Error("makeTracker default carries latestStats")
+    return { ...base, latestStats: { ...base.latestStats, hitAndRuns } }
+  }
+
+  it("sums only the trackers that report the field and lists hits highest first", () => {
+    // Insertion order is deliberately not count order, so the sort is exercised.
+    const trackers = [
+      withHitAndRuns(1, "Blutopia", 1),
+      withHitAndRuns(2, "MyAnonamouse", 0),
+      withHitAndRuns(3, "BTN", null),
+      withHitAndRuns(4, "Aither", 2),
+      withHitAndRuns(5, "Nebulance", 3),
+    ]
+    const result = computeAggregateStats(trackers)
+    expect(result.totalHitAndRuns).toBe(6)
+    expect(result.hitAndRunReportingTrackers).toBe(4)
+    expect(result.trackersWithHitAndRuns).toEqual([
+      { name: "Nebulance", count: 3 },
+      { name: "Aither", count: 2 },
+      { name: "Blutopia", count: 1 },
+    ])
+  })
+
+  it("reports zero reporting trackers when no tracker carries the field", () => {
+    const trackers = [withHitAndRuns(1, "BTN", null), makeTracker({ id: 2, latestStats: null })]
+    const result = computeAggregateStats(trackers)
+    expect(result.totalHitAndRuns).toBe(0)
+    expect(result.hitAndRunReportingTrackers).toBe(0)
+    expect(result.trackersWithHitAndRuns).toEqual([])
+  })
+
+  it("distinguishes a measured zero from unknown", () => {
+    const trackers = [withHitAndRuns(1, "Aither", 0), withHitAndRuns(2, "Blutopia", 0)]
+    const result = computeAggregateStats(trackers)
+    expect(result.totalHitAndRuns).toBe(0)
+    expect(result.hitAndRunReportingTrackers).toBe(2)
+    expect(result.trackersWithHitAndRuns).toEqual([])
+  })
+
+  it("returns empty hit & run stats for an empty fleet", () => {
+    const result = computeAggregateStats([])
+    expect(result.totalHitAndRuns).toBe(0)
+    expect(result.hitAndRunReportingTrackers).toBe(0)
+    expect(result.trackersWithHitAndRuns).toEqual([])
+  })
+})
+
+// ---------------------------------------------------------------------------
 // computeAlerts
 // ---------------------------------------------------------------------------
 
 describe("computeAlerts", () => {
   beforeEach(() => {
-    mockFindRegistryEntry.mockReset()
+    mockRegistryEntryFor.mockReset()
   })
 
   it("returns no alerts for a healthy tracker", () => {
-    mockFindRegistryEntry.mockReturnValue(
+    mockRegistryEntryFor.mockReturnValue(
       makeRegistryEntry({ rules: { minimumRatio: 0.4, seedTimeHours: 72, loginIntervalDays: 90 } })
     )
     const tracker = makeTracker({
@@ -380,6 +449,7 @@ describe("computeAlerts", () => {
       lastPolledAt: new Date().toISOString(),
       latestStats: {
         ratio: 2.5,
+        ratioIsInfinite: false,
         uploadedBytes: "1000",
         downloadedBytes: "400",
         seedingCount: 5,
@@ -439,7 +509,7 @@ describe("computeAlerts", () => {
   })
 
   it("generates a ratio-danger alert when ratio is below minimumRatio", () => {
-    mockFindRegistryEntry.mockReturnValue(
+    mockRegistryEntryFor.mockReturnValue(
       makeRegistryEntry({ rules: { minimumRatio: 0.4, seedTimeHours: 72, loginIntervalDays: 90 } })
     )
     const tracker = makeTracker({
@@ -449,6 +519,7 @@ describe("computeAlerts", () => {
       lastPolledAt: new Date().toISOString(),
       latestStats: {
         ratio: 0.3,
+        ratioIsInfinite: false,
         uploadedBytes: "300",
         downloadedBytes: "1000",
         seedingCount: 1,
@@ -474,7 +545,7 @@ describe("computeAlerts", () => {
   })
 
   it("does not generate ratio-danger alert when ratio meets minimumRatio", () => {
-    mockFindRegistryEntry.mockReturnValue(
+    mockRegistryEntryFor.mockReturnValue(
       makeRegistryEntry({ rules: { minimumRatio: 0.4, seedTimeHours: 72, loginIntervalDays: 90 } })
     )
     const tracker = makeTracker({
@@ -483,6 +554,7 @@ describe("computeAlerts", () => {
       lastError: null,
       latestStats: {
         ratio: 0.5,
+        ratioIsInfinite: false,
         uploadedBytes: "500",
         downloadedBytes: "1000",
         seedingCount: 1,
@@ -502,17 +574,82 @@ describe("computeAlerts", () => {
     expect(alerts.find((a) => a.type === "ratio-danger")).toBeUndefined()
   })
 
-  it("looks up registry by baseUrl not name", () => {
-    mockFindRegistryEntry.mockReturnValue(
+  it("suppresses the ratio-danger alert when the live requiredRatio is 0", () => {
+    // Phoenix at full seeding: the sliding requirement really is 0, and the
+    // registry's bracket cap must not keep the alert alive.
+    mockRegistryEntryFor.mockReturnValue(
+      makeRegistryEntry({ rules: { minimumRatio: 0.6, seedTimeHours: 72, loginIntervalDays: 90 } })
+    )
+    const tracker = makeTracker({
+      id: 3,
+      lastError: null,
+      latestStats: {
+        ratio: 0.2,
+        ratioIsInfinite: false,
+        uploadedBytes: "200",
+        downloadedBytes: "1000",
+        seedingCount: 1,
+        leechingCount: 0,
+        requiredRatio: 0,
+        warned: null,
+        freeleechTokens: null,
+        bufferBytes: null,
+        hitAndRuns: null,
+        seedbonus: null,
+        shareScore: null,
+        username: "u",
+        group: null,
+      },
+    })
+    const alerts = computeAlerts([tracker])
+    expect(alerts.find((a) => a.type === "ratio-danger")).toBeUndefined()
+  })
+
+  it("fires the ratio-danger alert from the live requiredRatio over the registry", () => {
+    mockRegistryEntryFor.mockReturnValue(
+      makeRegistryEntry({ rules: { minimumRatio: 0.4, seedTimeHours: 72, loginIntervalDays: 90 } })
+    )
+    const tracker = makeTracker({
+      id: 4,
+      lastError: null,
+      lastPolledAt: new Date().toISOString(),
+      latestStats: {
+        ratio: 2.0,
+        ratioIsInfinite: false,
+        uploadedBytes: "2000",
+        downloadedBytes: "1000",
+        seedingCount: 1,
+        leechingCount: 0,
+        requiredRatio: 2.5,
+        warned: null,
+        freeleechTokens: null,
+        bufferBytes: null,
+        hitAndRuns: null,
+        seedbonus: null,
+        shareScore: null,
+        username: "u",
+        group: null,
+      },
+    })
+    const alerts = computeAlerts([tracker])
+    const ratioAlert = alerts.find((a) => a.type === "ratio-danger")
+    expect(ratioAlert).toBeDefined()
+    expect(ratioAlert?.message).toContain("2.5")
+  })
+
+  it("keeps the registry rules when the user has renamed the row", () => {
+    mockRegistryEntryFor.mockReturnValue(
       makeRegistryEntry({ rules: { minimumRatio: 0.4, seedTimeHours: 72, loginIntervalDays: 90 } })
     )
     const tracker = makeTracker({
       id: 1,
-      name: "My Custom Name", // user renamed — should still match via baseUrl
+      name: "My Custom Name", // display only, never the registry key
+      registrySlug: "aither",
       baseUrl: "https://aither.cc",
       lastError: null,
       latestStats: {
         ratio: 0.2,
+        ratioIsInfinite: false,
         uploadedBytes: "200",
         downloadedBytes: "1000",
         seedingCount: 1,
@@ -529,7 +666,9 @@ describe("computeAlerts", () => {
       },
     })
     const alerts = computeAlerts([tracker])
-    expect(mockFindRegistryEntry).toHaveBeenCalledWith("https://aither.cc")
+    expect(mockRegistryEntryFor).toHaveBeenCalledWith(
+      expect.objectContaining({ registrySlug: "aither" })
+    )
     expect(alerts.find((a) => a.type === "ratio-danger")).toBeDefined()
   })
 
@@ -542,6 +681,7 @@ describe("computeAlerts", () => {
       lastError: null,
       latestStats: {
         ratio: 2.0,
+        ratioIsInfinite: false,
         uploadedBytes: "1000",
         downloadedBytes: "500",
         seedingCount: 5,
@@ -596,6 +736,7 @@ describe("computeAlerts", () => {
       isActive: true,
       latestStats: {
         ratio: 5.0,
+        ratioIsInfinite: false,
         uploadedBytes: "5000",
         downloadedBytes: "1000",
         seedingCount: 0,
@@ -626,6 +767,7 @@ describe("computeAlerts", () => {
       isActive: true,
       latestStats: {
         ratio: 2.5,
+        ratioIsInfinite: false,
         uploadedBytes: "1000",
         downloadedBytes: "400",
         seedingCount: 5,
@@ -652,6 +794,7 @@ describe("computeAlerts", () => {
       isActive: true,
       latestStats: {
         ratio: 2.0,
+        ratioIsInfinite: false,
         uploadedBytes: "1000",
         downloadedBytes: "500",
         seedingCount: null,
@@ -678,6 +821,7 @@ describe("computeAlerts", () => {
       isActive: false,
       latestStats: {
         ratio: 2.0,
+        ratioIsInfinite: false,
         uploadedBytes: "1000",
         downloadedBytes: "500",
         seedingCount: 0,
@@ -710,6 +854,31 @@ describe("computeAlerts", () => {
     expect(paused).toBeDefined()
     expect(paused?.dismissible).toBe(false)
     expect(paused?.message).toContain("Polling paused after repeated failures")
+  })
+
+  it.each([
+    [
+      "it retries on its own while unreachable",
+      "Request timed out",
+      "Tracker unreachable. Polling is paused and retries on its own",
+    ],
+    [
+      "the key needs checking once the tracker refused it",
+      "Authentication failed",
+      "Polling paused after repeated failures. Check the API key and resume",
+    ],
+  ])("says %s", (_, lastError, message) => {
+    mockRegistryEntryFor.mockReturnValue(makeRegistryEntry({}))
+    const tracker = makeTracker({
+      registrySlug: "aither",
+      pausedAt: "2026-11-01T02:30:00Z",
+      consecutiveFailures: 4,
+      lastError,
+    })
+
+    const paused = computeAlerts([tracker]).find((a) => a.type === "poll-paused")
+
+    expect(paused?.message).toBe(message)
   })
 
   it("suppresses error alert when tracker is paused", () => {
@@ -772,11 +941,84 @@ describe("computeAlerts", () => {
   })
 })
 
+describe("computeAlerts on a row the tracker list doesn't carry", () => {
+  const PAUSED_AT = "2026-10-30T09:00:00.000Z"
+  const UNLINKED_MESSAGE = "Not in the tracker list, so it isn't polled. Link, archive or delete it"
+
+  beforeEach(() => {
+    mockRegistryEntryFor.mockReset()
+  })
+
+  it.each<[string, Partial<TrackerSummary>, string | undefined]>([
+    [
+      "paused by the poll",
+      {
+        pausedAt: PAUSED_AT,
+        lastError:
+          "Not in the tracker list, so it isn't polled. It was set up for old-host.example",
+      },
+      PAUSED_AT,
+    ],
+    ["paused for failures first", { pausedAt: PAUSED_AT, lastError: "HTTP 301" }, PAUSED_AT],
+    ["paused by the user", { userPausedAt: PAUSED_AT }, PAUSED_AT],
+    ["not paused yet, with an old error", { lastError: "HTTP 301" }, undefined],
+  ])("raises the one unlinked alert when %s", (_, state, timestamp) => {
+    const alerts = computeAlerts([makeTracker({ ...state, linked: false })])
+    expect(alerts).toEqual([
+      {
+        key: "poll-paused-1",
+        type: "poll-paused",
+        trackerId: 1,
+        trackerName: "Aither",
+        trackerColor: "#00d4ff",
+        message: UNLINKED_MESSAGE,
+        timestamp,
+        dismissible: false,
+      },
+    ])
+  })
+
+  it("quiets the alerts its frozen last snapshot would raise", () => {
+    mockRegistryEntryFor.mockReturnValue(makeRegistryEntry())
+    const { latestStats } = makeTracker()
+    const frozen = makeTracker({
+      registrySlug: "aither",
+      lastPolledAt: new Date(Date.now() - 4 * 60 * 60 * 1000).toISOString(),
+      latestStats: latestStats && { ...latestStats, ratio: 0.3, seedingCount: 0, warned: true },
+    })
+    const types = (row: TrackerSummary) => computeAlerts([row]).map((a) => a.type)
+
+    // The same snapshot on a linked row raises each of them
+    expect(types(frozen)).toEqual(["ratio-danger", "stale-data", "zero-seeding", "warned"])
+    expect(types({ ...frozen, linked: false })).toEqual(["poll-paused"])
+  })
+
+  // Linking can't fix a duplicate, so its alert names the tracker it repeats.
+  it("tells a duplicate row which tracker another row already uses", () => {
+    const alerts = computeAlerts([
+      makeTracker({ linked: false, duplicateOf: "ReelFliX", pausedAt: PAUSED_AT }),
+    ])
+    expect(alerts.map((a) => a.message)).toEqual([
+      "Another of your trackers already uses ReelFliX. Archive or delete this one",
+    ])
+  })
+
+  // The link route takes only a row with no slug.
+  it("doesn't offer Link to a row holding a slug the list no longer carries", () => {
+    const alerts = computeAlerts([
+      makeTracker({ linked: false, registrySlug: "gone-tracker", pausedAt: PAUSED_AT }),
+    ])
+    expect(alerts.map((a) => a.message)).toEqual([
+      "Not in the tracker list, so it isn't polled. Archive or delete it",
+    ])
+  })
+})
+
 // ---------------------------------------------------------------------------
 // API dismissal helpers
 // ---------------------------------------------------------------------------
 
-describe("fetchDismissedKeys / postDismissAlert / deleteAllDismissed", () => {
+describe("fetchDismissedKeys / postDismissAlert", () => {
   afterEach(() => {
     vi.restoreAllMocks()
   })
@@ -825,21 +1067,6 @@ describe("fetchDismissedKeys / postDismissAlert / deleteAllDismissed", () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("network error")))
     await expect(postDismissAlert("some-key", "error")).resolves.toBe(false)
   })
-
-  it("deleteAllDismissed sends DELETE request", async () => {
-    const mockFetch = vi.fn().mockResolvedValue({ ok: true })
-    vi.stubGlobal("fetch", mockFetch)
-    await deleteAllDismissed()
-    expect(mockFetch).toHaveBeenCalledWith(
-      "/api/alerts/dismissed",
-      expect.objectContaining({ method: "DELETE" })
-    )
-  })
-
-  it("deleteAllDismissed returns false on fetch error (best-effort)", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("network error")))
-    await expect(deleteAllDismissed()).resolves.toBe(false)
-  })
 })
 
 // ---------------------------------------------------------------------------
@@ -886,6 +1113,17 @@ describe("computeSystemAlerts", () => {
     expect(result.find((a) => a.type === "update-available")).toBeUndefined()
   })
 
+  it("does not generate update-available alert when the running build is ahead of the latest release", () => {
+    const result = computeSystemAlerts({
+      latestVersion: "2.10.0",
+      currentVersion: "2.11.0",
+      failedBackups: [],
+      clients: [],
+      snapshotRetentionDays: 365,
+    })
+    expect(result.find((a) => a.type === "update-available")).toBeUndefined()
+  })
+
   it("does not generate update-available alert when latestVersion is absent", () => {
     const result = computeSystemAlerts({
       currentVersion: "1.0.0",
@@ -914,13 +1152,20 @@ describe("computeSystemAlerts", () => {
   })
 
   it("generates client-error alerts for enabled clients with errors", () => {
+    const since = "2026-10-28T00:00:00.000Z"
     const result = computeSystemAlerts({
       currentVersion: "1.0.0",
       failedBackups: [],
       clients: [
-        { id: 1, name: "qBittorrent", enabled: true, lastError: "Connection refused" },
-        { id: 2, name: "Deluge", enabled: false, lastError: "Timed out" },
-        { id: 3, name: "Transmission", enabled: true, lastError: null },
+        {
+          id: 1,
+          name: "qBittorrent",
+          enabled: true,
+          lastError: "Connection refused",
+          errorSince: since,
+        },
+        { id: 2, name: "Deluge", enabled: false, lastError: "Timed out", errorSince: since },
+        { id: 3, name: "Transmission", enabled: true, lastError: null, errorSince: null },
       ],
       snapshotRetentionDays: 365,
     })
@@ -932,6 +1177,29 @@ describe("computeSystemAlerts", () => {
     expect(clientAlert.trackerName).toBe("qBittorrent")
     expect(clientAlert.message).toBe("Connection refused")
     expect(clientAlert.dismissible).toBe(false)
+  })
+
+  // errorSince is the heartbeat's outage clock. A deep-poll failure on a client
+  // that still answers sets lastError alone, and must not read as an outage.
+  // Unlike the outage alert, the user may dismiss it.
+  it("warns instead of calling a reachable client down when only the deep poll failed", () => {
+    const result = computeSystemAlerts({
+      currentVersion: "1.0.0",
+      failedBackups: [],
+      clients: [
+        { id: 4, name: "Seedbox", enabled: true, lastError: "Stats paused", errorSince: null },
+      ],
+      snapshotRetentionDays: 365,
+    })
+    expect(result).toHaveLength(1)
+    expect(result[0]).toMatchObject({
+      key: "client-warning-4",
+      type: "client-warning",
+      trackerName: "Seedbox",
+      trackerColor: "var(--color-warn)",
+      message: "Stats paused",
+      dismissible: true,
+    })
   })
 
   it("generates retention-unconfigured alert when snapshotRetentionDays is null", () => {
@@ -950,6 +1218,18 @@ describe("computeSystemAlerts", () => {
     expect(retentionAlert?.dismissible).toBe(true)
   })
 
+  it("does not nag when the user answered the prompt with keep-forever", () => {
+    // null days plus an answered prompt is a deliberate choice, not neglect.
+    const result = computeSystemAlerts({
+      currentVersion: "1.0.0",
+      failedBackups: [],
+      clients: [],
+      snapshotRetentionDays: null,
+      retentionAnswered: true,
+    })
+    expect(result.find((a) => a.type === "retention-unconfigured")).toBeUndefined()
+  })
+
   it("does not generate retention alert when snapshotRetentionDays is configured", () => {
     const result = computeSystemAlerts({
       currentVersion: "1.0.0",
@@ -965,7 +1245,15 @@ describe("computeSystemAlerts", () => {
       latestVersion: "2.0.0",
       currentVersion: "1.0.0",
       failedBackups: [{ createdAt: "2026-01-15T03:00:00.000Z" }],
-      clients: [{ id: 1, name: "qBt", enabled: true, lastError: "Unreachable" }],
+      clients: [
+        {
+          id: 1,
+          name: "qBt",
+          enabled: true,
+          lastError: "Unreachable",
+          errorSince: "2026-01-15T03:00:00.000Z",
+        },
+      ],
       snapshotRetentionDays: null,
     })
     expect(result).toHaveLength(4)
@@ -1090,6 +1378,7 @@ describe("getTrackerHealth", () => {
         pausedAt: "2026-03-17T00:00:00Z",
         latestStats: {
           ratio: 5.0,
+          ratioIsInfinite: false,
           uploadedBytes: "5000",
           downloadedBytes: "1000",
           seedingCount: 10,
@@ -1142,6 +1431,7 @@ describe("getTrackerHealth", () => {
         lastError: null,
         latestStats: {
           ratio: 3.0,
+          ratioIsInfinite: false,
           uploadedBytes: "3000",
           downloadedBytes: "1000",
           seedingCount: 5,
@@ -1168,6 +1458,7 @@ describe("getTrackerHealth", () => {
         lastError: null,
         latestStats: {
           ratio: 0.3,
+          ratioIsInfinite: false,
           uploadedBytes: "300",
           downloadedBytes: "1000",
           seedingCount: 2,
@@ -1185,5 +1476,91 @@ describe("getTrackerHealth", () => {
       })
     )
     expect(health).toBe("critical")
+  })
+})
+
+// A restore gives every tracker and client a new id, so a dismissed alert's key
+// has to follow it or the alert comes back.
+describe("remapAlertKey", () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date("2027-06-10T12:00:00Z"))
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  /** One alert of every type, with each tracker and client id raised by `shift`. */
+  function everyAlert(shift: number) {
+    const now = Date.now()
+    const stats = makeTracker().latestStats
+    const failing = makeTracker({
+      id: 7 + shift,
+      pausedAt: new Date(now).toISOString(),
+      joinedAt: "2026-06-10",
+      latestStats: stats && {
+        ...stats,
+        ratio: 0.5,
+        requiredRatio: 1,
+        seedingCount: 0,
+        warned: true,
+      },
+    })
+    const erroring = makeTracker({
+      id: 8 + shift,
+      lastError: "Timeout",
+      lastPolledAt: new Date(now - 3 * 3_600_000).toISOString(),
+    })
+    const promoted = makeTracker({ id: 9 + shift })
+    const ranks = new Map([
+      [
+        promoted.id,
+        [
+          makeSnapshot({ group: "User", polledAt: new Date(now - 3_600_000).toISOString() }),
+          makeSnapshot({ group: "Power User", polledAt: new Date(now).toISOString() }),
+        ],
+      ],
+    ])
+    const since = new Date(now).toISOString()
+    return [
+      ...computeAlerts([failing, erroring]),
+      ...detectRankChanges([promoted], ranks),
+      ...computeSystemAlerts({
+        latestVersion: "2.15.0",
+        currentVersion: "2.14.0",
+        failedBackups: [{ createdAt: "2027-06-09T03:00:00.000Z" }],
+        clients: [
+          { id: 3 + shift, name: "home", enabled: true, lastError: "Refused", errorSince: since },
+          { id: 4 + shift, name: "seedbox", enabled: true, lastError: "Paused", errorSince: null },
+        ],
+        snapshotRetentionDays: null,
+      }),
+    ]
+  }
+
+  it("moves each id to where computeAlerts would put the new one", () => {
+    const before = everyAlert(0)
+    const after = everyAlert(100)
+    const ids = {
+      tracker: new Map([7, 8, 9].map((id) => [id, id + 100])),
+      client: new Map([3, 4].map((id) => [id, id + 100])),
+    }
+
+    // Every type in the table shows up here, so a new type fails until it does
+    expect(new Set(before.map((a) => a.type))).toEqual(new Set(Object.keys(ALERT_KEY_ID)))
+    expect(before.map((a) => remapAlertKey(a.key, a.type, ids))).toEqual(after.map((a) => a.key))
+  })
+
+  it("drops a key whose tracker or client is not in the backup", () => {
+    const ids = { tracker: new Map([[7, 107]]), client: new Map<number, number>() }
+    expect(remapAlertKey("ratio-danger-8", "ratio-danger", ids)).toBeNull()
+    expect(remapAlertKey("client-warning-3", "client-warning", ids)).toBeNull()
+  })
+
+  it("keeps a key whose type carries no id it knows", () => {
+    const ids = { tracker: new Map([[1, 101]]), client: new Map([[1, 101]]) }
+    expect(remapAlertKey("tracker-down-1", "tracker_down", ids)).toBe("tracker-down-1")
+    expect(remapAlertKey("constructor-1", "constructor", ids)).toBe("constructor-1")
   })
 })

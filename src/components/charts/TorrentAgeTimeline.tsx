@@ -81,10 +81,12 @@ function TorrentAgeTimeline({ torrents, accentColor }: TorrentAgeTimelineProps) 
         lineStyle: {
           color: accentColor,
           width: 2,
+          shadowColor: accentColor,
+          shadowBlur: 8,
         },
         areaStyle: buildGlowAreaStyle(accentColor),
         emphasis: {
-          lineStyle: { width: 3 },
+          lineStyle: { shadowBlur: 16, shadowColor: accentColor },
         },
       },
     ],

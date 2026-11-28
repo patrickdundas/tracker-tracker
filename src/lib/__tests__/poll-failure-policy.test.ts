@@ -1,18 +1,30 @@
 import { describe, expect, it } from "vitest"
 import {
-  isPermanentPollFailure,
-  isRateLimitFailure,
-  isWithinRetryBackoff,
+  NON_CREDENTIAL_PAUSE_THRESHOLD,
+  POLL_FAILURE_THRESHOLD,
   POLL_RETRY_BASE_MS,
   POLL_RETRY_MAX_MS,
+} from "@/lib/limits"
+import {
+  isCredentialPollFailure,
+  isRateLimitFailure,
+  isWithinRetryBackoff,
+  pauseThresholdFor,
   pollRetryDelayMs,
 } from "@/lib/poll-failure-policy"
 
-describe("isPermanentPollFailure", () => {
-  it.each(["Authentication failed", "Session expired", "Invalid credentials"])(
-    "treats %s as permanent",
+describe("isCredentialPollFailure", () => {
+  it.each([
+    "Authentication failed",
+    "Session expired",
+    "Invalid credentials",
+    "Invalid credentials or Alt 2FA Token",
+    "Tracker redirected the request",
+    "Account is disabled on the tracker. Log in on the site to see why",
+  ])(
+    "treats %s as a credential failure",
     (msg) => {
-      expect(isPermanentPollFailure(msg)).toBe(true)
+      expect(isCredentialPollFailure(msg)).toBe(true)
     }
   )
 
@@ -28,13 +40,13 @@ describe("isPermanentPollFailure", () => {
     "Proxy connection failed",
     "API returned 500",
   ])("treats %s as transient", (msg) => {
-    expect(isPermanentPollFailure(msg)).toBe(false)
+    expect(isCredentialPollFailure(msg)).toBe(false)
   })
 
   it("handles null and empty messages", () => {
-    expect(isPermanentPollFailure(null)).toBe(false)
-    expect(isPermanentPollFailure(undefined)).toBe(false)
-    expect(isPermanentPollFailure("")).toBe(false)
+    expect(isCredentialPollFailure(null)).toBe(false)
+    expect(isCredentialPollFailure(undefined)).toBe(false)
+    expect(isCredentialPollFailure("")).toBe(false)
   })
 })
 
@@ -79,14 +91,14 @@ describe("isWithinRetryBackoff", () => {
     ).toBe(false)
   })
 
-  it("blocks a retry inside the window and allows it after", () => {
+  it("blocks a retry inside the window and allows it once the tick that reaches it runs", () => {
     const tracker = {
-      consecutiveFailures: 3, // 20 minute backoff
+      consecutiveFailures: 3, // 20 minute backoff, less the 60s tolerance
       lastError: "Request timed out",
-      lastErrorAt: new Date(now - 19 * 60_000),
+      lastErrorAt: new Date(now - 18 * 60_000),
     }
     expect(isWithinRetryBackoff(tracker, now)).toBe(true)
-    expect(isWithinRetryBackoff({ ...tracker, lastErrorAt: new Date(now - 21 * 60_000) }, now)).toBe(
+    expect(isWithinRetryBackoff({ ...tracker, lastErrorAt: new Date(now - 19 * 60_000) }, now)).toBe(
       false
     )
   })
@@ -107,5 +119,17 @@ describe("isWithinRetryBackoff", () => {
       lastErrorAt: new Date(now - 61 * 60_000),
     }
     expect(isWithinRetryBackoff(tracker, now)).toBe(false)
+  })
+})
+
+describe("pauseThresholdFor", () => {
+  it("pauses credential failures fast and everything else only at the ceiling", () => {
+    expect(pauseThresholdFor("Session expired")).toBe(POLL_FAILURE_THRESHOLD)
+    expect(pauseThresholdFor("Tracker redirected the request")).toBe(POLL_FAILURE_THRESHOLD)
+    expect(pauseThresholdFor("Request timed out")).toBe(NON_CREDENTIAL_PAUSE_THRESHOLD)
+    expect(pauseThresholdFor("Tracker returned an unexpected response")).toBe(
+      NON_CREDENTIAL_PAUSE_THRESHOLD
+    )
+    expect(NON_CREDENTIAL_PAUSE_THRESHOLD).toBe(24)
   })
 })

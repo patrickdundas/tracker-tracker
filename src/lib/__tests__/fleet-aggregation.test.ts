@@ -3,14 +3,15 @@
 import { describe, expect, it } from "vitest"
 import type { TorrentRaw, TrackerTag } from "@/lib/fleet"
 import { computeFleetAggregation } from "@/lib/fleet-aggregation"
+import type { TagGroup, TagGroupMember } from "@/types/api"
 
 // ---------------------------------------------------------------------------
 // Fixtures
 // ---------------------------------------------------------------------------
 
 const TRACKER_TAGS: TrackerTag[] = [
-  { tag: "aither", name: "Aither", color: "#01d4ff" },
-  { tag: "blutopia", name: "Blutopia", color: "#3b82f6" },
+  { tag: "aither", name: "Aither", color: "#01d4ff", registrySlug: null },
+  { tag: "blutopia", name: "Blutopia", color: "#3b82f6", registrySlug: null },
 ]
 
 const CROSS_SEED_TAGS = ["cross-seed"]
@@ -45,6 +46,8 @@ function makeTorrent(overrides: Partial<TorrentRaw> & { hash: string }): Torrent
     availability: overrides.availability ?? 1.0,
     progress: overrides.progress ?? 1.0,
     clientName: overrides.clientName ?? "qbt-1",
+    // Optional: only fixtures exercising announce-URL matching set this.
+    tracker: overrides.tracker,
   }
 }
 
@@ -153,6 +156,7 @@ describe("computeFleetAggregation", () => {
       expect(result.stats.torrentCount).toBe(0)
       expect(result.stats.totalSeeding).toBe(0)
       expect(result.stats.totalLeeching).toBe(0)
+      expect(result.stats.totalInactive).toBe(0)
       expect(result.stats.fleetUploadSpeed).toBe(0)
       expect(result.stats.fleetDownloadSpeed).toBe(0)
       expect(result.stats.totalLibrarySize).toBe(0)
@@ -294,6 +298,28 @@ describe("computeFleetAggregation", () => {
       const result = computeFleetAggregation(ALL_TORRENTS, TRACKER_TAGS, CROSS_SEED_TAGS)
       expect(result.stats.totalSeeding).toBe(5)
       expect(result.stats.totalLeeching).toBe(1)
+      expect(result.stats.totalInactive).toBe(0)
+    })
+
+    it("counts a stopped torrent as inactive, not seeding or leeching", () => {
+      // qBT 5.x reports a stopped seed as stoppedUP. It used to fall through to leeching.
+      const stopped = makeTorrent({ hash: "stopped1", state: "stoppedUP", uploadSpeed: 0 })
+      const result = computeFleetAggregation([T1, T3, stopped], TRACKER_TAGS, CROSS_SEED_TAGS)
+      expect(result.stats.totalSeeding).toBe(1)
+      expect(result.stats.totalLeeching).toBe(1)
+      expect(result.stats.totalInactive).toBe(1)
+    })
+
+    it("splits every torrent into exactly one of seeding, leeching or inactive", () => {
+      const inactive = ["stoppedUP", "pausedDL", "queuedUP", "checkingUP", "error"].map(
+        (state, i) => makeTorrent({ hash: `inactive${i}`, state, uploadSpeed: 0 })
+      )
+      const torrents = [...ALL_TORRENTS, ...inactive]
+      const { stats } = computeFleetAggregation(torrents, TRACKER_TAGS, CROSS_SEED_TAGS)
+      expect(stats.totalInactive).toBe(inactive.length)
+      expect(stats.totalSeeding + stats.totalLeeching + stats.totalInactive).toBe(
+        stats.torrentCount
+      )
     })
 
     it("sums upload and download speeds", () => {
@@ -621,14 +647,19 @@ describe("computeFleetAggregation", () => {
 
   // 13. Edge cases
   describe("edge cases", () => {
-    // ratio -1 sentinel (qBT uses -1 for infinite ratio: downloaded=0, i.e. pure cross-seed)
+    // ratio -1 sentinel (qBT's infinite ratio, see INFINITE_TORRENT_RATIO in torrent-utils)
     describe("ratio -1 sentinel", () => {
-      it("excludes ratio=-1 torrent from ratioDistribution", () => {
+      it("counts a ratio=-1 torrent in the top ratioDistribution bucket", () => {
         const infinite = makeTorrent({ hash: "inf1", tags: "aither", ratio: -1 })
         const result = computeFleetAggregation([infinite], TRACKER_TAGS, CROSS_SEED_TAGS)
-        for (const bucket of result.ratioDistribution) {
-          expect(bucket.count).toBe(0)
-        }
+        expect(result.ratioDistribution.map((b) => [b.label, b.count])).toEqual([
+          ["<0.5", 0],
+          ["0.5-1", 0],
+          ["1-2", 0],
+          ["2-5", 0],
+          ["5-10", 0],
+          ["10+", 1],
+        ])
       })
 
       it("excludes ratio=-1 torrent from trackerHealth.avgRatio", () => {
@@ -638,6 +669,14 @@ describe("computeFleetAggregation", () => {
         // validRatioCount is 0, so avgRatio falls back to 0
         expect(aither?.avgRatio).toBe(0)
       })
+    })
+
+    it("excludes a bad negative ratio from trackerHealth.avgRatio", () => {
+      const good = makeTorrent({ hash: "neg1", tags: "aither", ratio: 2 })
+      const bad = makeTorrent({ hash: "neg2", tags: "aither", ratio: -0.5 })
+      const result = computeFleetAggregation([good, bad], TRACKER_TAGS, CROSS_SEED_TAGS)
+      const aither = result.trackerHealth.find((t) => t.name === "Aither")
+      expect(aither?.avgRatio).toBe(2)
     })
 
     // Torrent whose tags contain no matching tracker tag
@@ -730,5 +769,187 @@ describe("computeFleetAggregation", () => {
         expect(aither?.avgSeedTimeDays).toBeCloseTo(0.5, 5)
       })
     })
+  })
+})
+
+// ─── Issue #152: attribute torrents by announce URL ───────────────────────
+// "I have a cross-seed label but no tracker-specific labels ... would prefer
+// Tracker Tracker to get the tracker from the tracker URL."
+describe("computeFleetAggregation — announce URL matching (issue #152)", () => {
+  const TAGGED_AND_URL: TrackerTag[] = [
+    {
+      tag: "aither",
+      name: "Aither",
+      color: "#01d4ff",
+      baseUrl: "https://aither.cc",
+      registrySlug: null,
+    },
+    // An untagged tracker is keyed by its announce host instead.
+    {
+      tag: "example.org",
+      name: "Example",
+      color: "#3b82f6",
+      baseUrl: "https://example.org",
+      registrySlug: null,
+    },
+  ]
+
+  it("attributes a torrent with no tracker tag via its announce URL", () => {
+    const torrent = makeTorrent({
+      hash: "u1",
+      tags: "cross-seed",
+      tracker: "https://tracker.example.org/announce?passkey=secret",
+    })
+
+    const result = computeFleetAggregation([torrent], TAGGED_AND_URL, CROSS_SEED_TAGS)
+    const example = result.trackerHealth.find((t) => t.name === "Example")
+    expect(example?.torrentCount).toBe(1)
+  })
+
+  it("still prefers an explicit tag when one is present", () => {
+    const torrent = makeTorrent({
+      hash: "u2",
+      tags: "aither",
+      tracker: "https://tracker.example.org/announce",
+    })
+
+    const result = computeFleetAggregation([torrent], TAGGED_AND_URL, CROSS_SEED_TAGS)
+    expect(result.trackerHealth.find((t) => t.name === "Aither")?.torrentCount).toBe(1)
+    expect(result.trackerHealth.find((t) => t.name === "Example")?.torrentCount ?? 0).toBe(0)
+  })
+
+  it("leaves torrents from unknown sites unattributed", () => {
+    const torrent = makeTorrent({
+      hash: "u3",
+      tags: "",
+      tracker: "https://tracker.unknown.test/announce",
+    })
+
+    const result = computeFleetAggregation([torrent], TAGGED_AND_URL, CROSS_SEED_TAGS)
+    for (const t of result.trackerHealth) expect(t.torrentCount).toBe(0)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Tag group breakdowns (issue #47)
+// ---------------------------------------------------------------------------
+//
+// The dashboard shows these across the whole fleet; a tracker's detail page shows the
+// same groups over just that tracker's torrents, computed separately in
+// useTrackerTorrents. The two have to agree on what a count means, so the invariants
+// worth pinning are the ones that would let them drift:
+//   1. Fleet counts sum across trackers. If this ever scoped itself to one tracker the
+//      numbers would quietly shrink.
+//   2. Member tags match case-sensitively, the way the detail page matches them.
+
+function tagMember(tag: string, label = tag, color: string | null = null): TagGroupMember {
+  return { id: 1, groupId: 1, tag, label, color, sortOrder: 0 }
+}
+
+function makeTagGroup(members: TagGroupMember[], countUnmatched = false): TagGroup {
+  return {
+    id: 1,
+    name: "Resolution",
+    emoji: "📺",
+    chartType: "bar",
+    description: null,
+    sortOrder: 0,
+    countUnmatched,
+    members,
+  }
+}
+
+const RESOLUTION = makeTagGroup([tagMember("4k", "UHD"), tagMember("1080p", "FHD")])
+
+describe("computeFleetAggregation — tag groups", () => {
+  it("sums member tags across every tracker in the fleet", () => {
+    const torrents = [
+      makeTorrent({ hash: "a1", tags: "aither,4k" }),
+      makeTorrent({ hash: "a2", tags: "aither,4k" }),
+      makeTorrent({ hash: "b1", tags: "blutopia,4k" }),
+      makeTorrent({ hash: "b2", tags: "blutopia,1080p" }),
+    ]
+
+    const result = computeFleetAggregation(torrents, TRACKER_TAGS, CROSS_SEED_TAGS, [RESOLUTION])
+
+    // Guard the fixture: these torrents really do span two trackers, so a breakdown that
+    // collapsed to a single tracker could not produce a UHD count of 3.
+    expect(result.trackerHealth.find((t) => t.name === "Aither")?.torrentCount).toBe(2)
+    expect(result.trackerHealth.find((t) => t.name === "Blutopia")?.torrentCount).toBe(2)
+
+    expect(result.tagGroupBreakdowns).toHaveLength(1)
+    expect(result.tagGroupBreakdowns[0].memberCounts).toEqual([
+      { label: "UHD", count: 3, color: null },
+      { label: "FHD", count: 1, color: null },
+    ])
+    expect(result.tagGroupBreakdowns[0].unmatchedCount).toBe(0)
+  })
+
+  it("matches member tags case-sensitively", () => {
+    const torrents = [
+      makeTorrent({ hash: "c1", tags: "aither,4K" }),
+      makeTorrent({ hash: "c2", tags: "aither,4k" }),
+    ]
+
+    const result = computeFleetAggregation(torrents, TRACKER_TAGS, CROSS_SEED_TAGS, [RESOLUTION])
+
+    expect(result.tagGroupBreakdowns[0].memberCounts).toEqual([
+      { label: "UHD", count: 1, color: null },
+    ])
+  })
+
+  it("counts a torrent once even when it repeats a member tag", () => {
+    const torrents = [makeTorrent({ hash: "d1", tags: "aither,4k,4k" })]
+
+    const result = computeFleetAggregation(torrents, TRACKER_TAGS, CROSS_SEED_TAGS, [RESOLUTION])
+
+    expect(result.tagGroupBreakdowns[0].memberCounts).toEqual([
+      { label: "UHD", count: 1, color: null },
+    ])
+  })
+
+  it("drops members nothing is tagged with", () => {
+    const torrents = [makeTorrent({ hash: "e1", tags: "aither,4k" })]
+
+    const result = computeFleetAggregation(torrents, TRACKER_TAGS, CROSS_SEED_TAGS, [RESOLUTION])
+
+    expect(result.tagGroupBreakdowns[0].memberCounts.map((m) => m.label)).toEqual(["UHD"])
+  })
+
+  it("counts torrents carrying none of the group's tags as unmatched", () => {
+    const torrents = [
+      makeTorrent({ hash: "f1", tags: "aither,4k" }),
+      makeTorrent({ hash: "f2", tags: "aither" }),
+      makeTorrent({ hash: "f3", tags: "blutopia" }),
+    ]
+
+    const result = computeFleetAggregation(torrents, TRACKER_TAGS, CROSS_SEED_TAGS, [RESOLUTION])
+
+    expect(result.tagGroupBreakdowns[0].unmatchedCount).toBe(2)
+  })
+
+  it("omits a group with no matches when it does not count unmatched", () => {
+    const torrents = [makeTorrent({ hash: "g1", tags: "aither" })]
+
+    const result = computeFleetAggregation(torrents, TRACKER_TAGS, CROSS_SEED_TAGS, [RESOLUTION])
+
+    expect(result.tagGroupBreakdowns).toEqual([])
+  })
+
+  it("keeps a group with no matches when it counts unmatched torrents", () => {
+    const group = makeTagGroup([tagMember("4k", "UHD")], true)
+    const torrents = [makeTorrent({ hash: "h1", tags: "aither" })]
+
+    const result = computeFleetAggregation(torrents, TRACKER_TAGS, CROSS_SEED_TAGS, [group])
+
+    expect(result.tagGroupBreakdowns).toHaveLength(1)
+    expect(result.tagGroupBreakdowns[0].memberCounts).toEqual([])
+    expect(result.tagGroupBreakdowns[0].unmatchedCount).toBe(1)
+  })
+
+  it("returns an empty breakdown when the caller passes no tag groups", () => {
+    const result = computeFleetAggregation(ALL_TORRENTS, TRACKER_TAGS, CROSS_SEED_TAGS)
+
+    expect(result.tagGroupBreakdowns).toEqual([])
   })
 })

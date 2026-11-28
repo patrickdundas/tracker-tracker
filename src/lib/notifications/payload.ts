@@ -1,9 +1,10 @@
 // src/lib/notifications/payload.ts
 //
-// Functions: buildDiscordEmbed, buildDescription
+// Functions: buildDiscordEmbed, buildTitle, trackerDownLine, buildDescription
 
 import { CHART_THEME } from "@/components/charts/lib/theme"
 import { hexToInt } from "@/lib/color-utils"
+import { isUnreachableMessage } from "@/lib/error-utils"
 import { formatBytesNum, formatCount, formatPercent, formatRatio } from "@/lib/formatters"
 import type { NotificationEventType } from "@/lib/notifications/types"
 
@@ -62,13 +63,39 @@ export function buildDiscordEmbed(input: EmbedInput): DiscordEmbed {
   const source = includeTrackerName ? trackerName : "A tracker"
 
   const embed: DiscordEmbed = {
-    title: EVENT_TITLES[eventType] ?? eventType,
+    title: buildTitle(eventType, data),
     description: buildDescription(eventType, source, storeUsernames, data),
     color: EVENT_COLORS[eventType] ?? hexToInt(CHART_THEME.textTertiary),
     timestamp: new Date().toISOString(),
   }
 
   return embed
+}
+
+// ---------------------------------------------------------------------------
+// tracker_down fires for every poll failure, but only a connectivity failure
+// means the tracker is unreachable. A rejected key or a changed payload is a
+// tracker that answered, and the embed says so instead.
+// ---------------------------------------------------------------------------
+
+const GENERIC_POLL_ERRORS: ReadonlySet<string> = new Set(["Poll failed", "Unknown error"])
+
+function buildTitle(eventType: NotificationEventType, data: Record<string, unknown>): string {
+  if (eventType === "tracker_down" && !isUnreachableMessage(String(data.error ?? ""))) {
+    return "Tracker Poll Failed"
+  }
+  return EVENT_TITLES[eventType] ?? eventType
+}
+
+// A tracker already paused only notifies when a retry turns the pause hard, and
+// from then on it waits for the user.
+function trackerDownLine(source: string, data: Record<string, unknown>): string {
+  const error = String(data.error ?? "Unknown error")
+  if (isUnreachableMessage(error)) return `${source} is unreachable: ${error}`
+  const line = GENERIC_POLL_ERRORS.has(error)
+    ? `${source} poll failed`
+    : `${source} poll failed: ${error}`
+  return data.paused ? `${line}. Polling stays paused until you resume it.` : line
 }
 
 function buildDescription(
@@ -86,14 +113,14 @@ function buildDescription(
     case "hit_and_run":
       return `${source} received a new Hit & Run`
     case "tracker_down":
-      return `${source} is unreachable: ${data.error ?? "Unknown error"}`
+      return trackerDownLine(source, data)
     case "buffer_milestone": {
       const bytes = data.bufferBytes as number | undefined
       const label = bytes ? formatBytesNum(bytes) : "unknown"
       return `${source} buffer reached **${label}**`
     }
     case "warned":
-      return `${source} has been issued a warning by the tracker`
+      return `${source} put a warning on your account`
     case "ratio_danger": {
       const curr = formatRatio(Number(data.currentRatio ?? 0))
       const min = formatRatio(Number(data.minimumRatio ?? 0))
@@ -111,12 +138,12 @@ function buildDescription(
     }
     case "anniversary": {
       const label = data.label as string | undefined
-      return label ? `${source} — ${label}` : `${source} membership anniversary`
+      return label ? `${source} · ${label}` : `${source} membership anniversary`
     }
     case "bonus_cap": {
       const current = formatCount(Number(data.currentBonus ?? 0))
       const cap = formatCount(Number(data.capLimit ?? 0))
-      return `${source} bonus points at **${current}** (cap: ${cap}). Spend them before they're wasted!`
+      return `${source} bonus points at **${current}** (cap: ${cap}). CAPPED`
     }
     case "vip_expiring": {
       const expiry = data.vipUntil ? new Date(String(data.vipUntil)) : null
@@ -127,14 +154,14 @@ function buildDescription(
       const count = Number(data.count ?? 0)
       const limit = Number(data.limit ?? 0)
       const pct = limit > 0 ? Math.round((count / limit) * 100) : 0
-      return `${source} unsatisfied torrents at **${count}/${limit}** (${formatPercent(pct, 0)}). Download capacity running low.`
+      return `${source} unsatisfied torrents at **${count}/${limit}** (${formatPercent(pct, { decimals: 0 })})`
     }
     case "active_hnrs": {
       const count = Number(data.count ?? 0)
-      return `${source} has **${count}** active Hit & Run${count !== 1 ? "s" : ""}. Seed them to avoid penalties.`
+      return `${source} has **${count}** inactive Hit & Run${count !== 1 ? "s" : ""}. Seed them to avoid penalties.`
     }
     case "download_disabled":
-      return `${source} has lost download privileges — ratio may have dropped or account was restricted`
+      return `${source} lost download privileges. The ratio may have dropped, or the account was restricted.`
     default:
       return `${source} triggered a notification`
   }

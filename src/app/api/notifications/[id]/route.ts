@@ -16,8 +16,9 @@ import { encrypt } from "@/lib/crypto"
 import { db } from "@/lib/db"
 import { notificationTargets } from "@/lib/db/schema"
 import { errMsg } from "@/lib/error-utils"
-import { SHORT_NAME_MAX } from "@/lib/limits"
+import { HNR_SUSTAINED_POLLS_MAX, SHORT_NAME_MAX } from "@/lib/limits"
 import { log } from "@/lib/logger"
+import { NOTIFY_TOGGLE_KEYS } from "@/lib/notifications/types"
 import { validateNotificationConfig } from "@/lib/notifications/validate"
 
 export async function PATCH(req: Request, { params }: RouteContext) {
@@ -80,22 +81,7 @@ export async function PATCH(req: Request, { params }: RouteContext) {
   }
 
   // Boolean event toggles
-  for (const key of [
-    "notifyRatioDrop",
-    "notifyHitAndRun",
-    "notifyTrackerDown",
-    "notifyBufferMilestone",
-    "notifyWarned",
-    "notifyRatioDanger",
-    "notifyZeroSeeding",
-    "notifyRankChange",
-    "notifyAnniversary",
-    "notifyBonusCap",
-    "notifyVipExpiring",
-    "notifyUnsatisfiedLimit",
-    "notifyActiveHnrs",
-    "includeTrackerName",
-  ] as const) {
+  for (const key of [...NOTIFY_TOGGLE_KEYS, "includeTrackerName"] as const) {
     if (key in fields) {
       if (typeof fields[key] !== "boolean") {
         return NextResponse.json({ error: `${key} must be a boolean` }, { status: 400 })
@@ -117,6 +103,7 @@ export async function PATCH(req: Request, { params }: RouteContext) {
         "bonusCapLimit",
         "vipExpiringDays",
         "unsatisfiedLimitPercent",
+        "hnrSustainedPolls",
       ])
       for (const key of Object.keys(t)) {
         if (!allowed.has(key)) {
@@ -176,6 +163,20 @@ export async function PATCH(req: Request, { params }: RouteContext) {
       ) {
         return NextResponse.json(
           { error: "thresholds.unsatisfiedLimitPercent must be a number between 1 and 100" },
+          { status: 400 }
+        )
+      }
+      if (
+        "hnrSustainedPolls" in t &&
+        (typeof t.hnrSustainedPolls !== "number" ||
+          !Number.isInteger(t.hnrSustainedPolls) ||
+          t.hnrSustainedPolls < 1 ||
+          t.hnrSustainedPolls > HNR_SUSTAINED_POLLS_MAX)
+      ) {
+        return NextResponse.json(
+          {
+            error: `thresholds.hnrSustainedPolls must be an integer between 1 and ${HNR_SUSTAINED_POLLS_MAX}`,
+          },
           { status: 400 }
         )
       }

@@ -130,6 +130,22 @@ export function ProxySection({ initialProxy, trackers }: ProxySectionProps) {
     })
   }
 
+  // Shown with the toggle off too, so a saved proxy can be switched off, and
+  // with no host needed then.
+  const saveBar = (
+    <SaveDiscardBar
+      dirty={proxyHasChanges}
+      saving={savingProxy}
+      onSave={handleSaveProxy}
+      saveDisabled={proxyEnabled && !proxyHost.trim()}
+      error={proxyError}
+      success={proxySuccess ? "Proxy settings saved." : null}
+      saveLabel="Save Proxy"
+      justify="end"
+      showDivider={false}
+    />
+  )
+
   return (
     <SettingsSection
       id="proxy"
@@ -149,7 +165,7 @@ export function ProxySection({ initialProxy, trackers }: ProxySectionProps) {
           setProxyEnabled(v)
           clearProxySuccess()
         }}
-        description="When enabled, all API polling requests to trackers are routed through the configured proxy server instead of your direct IP."
+        description="When enabled, polling requests for trackers that have Use Proxy turned on go through the configured proxy instead of your direct IP."
       />
 
       {proxyEnabled && (
@@ -229,17 +245,7 @@ export function ProxySection({ initialProxy, trackers }: ProxySectionProps) {
 
           <div className="border-t border-border" />
 
-          <SaveDiscardBar
-            dirty={proxyHasChanges}
-            saving={savingProxy}
-            onSave={handleSaveProxy}
-            saveDisabled={!proxyHost.trim()}
-            error={proxyError}
-            success={proxySuccess ? "Proxy settings saved." : null}
-            saveLabel="Save Proxy"
-            justify="end"
-            showDivider={false}
-          />
+          {saveBar}
 
           <div className="border-t border-border" />
 
@@ -251,11 +257,11 @@ export function ProxySection({ initialProxy, trackers }: ProxySectionProps) {
               onClick={handleTestProxy}
             >
               {proxyTestStatus === "pending"
-                ? "Testing..."
+                ? "Testing…"
                 : proxyTestStatus === "success"
                   ? "Connected"
                   : proxyTestStatus === "failed"
-                    ? "Failed — Retry"
+                    ? "Failed. Retry"
                     : "Test Connection"}
             </Button>
             {proxyTestStatus === "success" && (
@@ -269,6 +275,7 @@ export function ProxySection({ initialProxy, trackers }: ProxySectionProps) {
           </div>
         </>
       )}
+      {!proxyEnabled && saveBar}
 
       <div className="border-t border-border" />
 
@@ -293,10 +300,6 @@ export function ProxySection({ initialProxy, trackers }: ProxySectionProps) {
             dialog.
           </Paragraph>
         )}
-        <Subtext>
-          Toggle proxy usage for individual trackers via their settings dialog on the tracker detail
-          page.
-        </Subtext>
       </div>
     </SettingsSection>
   )

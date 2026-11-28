@@ -10,17 +10,22 @@
 
 import fs from "node:fs"
 import path from "node:path"
+import { DEFAULT_API_PATHS, VALID_PLATFORM_TYPES } from "@/data/platform-types"
 import type { TrackerRegistryEntry } from "@/data/tracker-registry"
 import {
+  findSharedHosts,
   isEmpty,
   LOGO_NAME_RE,
   normalizeTrackerUrl,
   PLACEHOLDER_RE,
   SLUG_RE,
   VALID_CONTENT_CATEGORIES,
+  validateAnnounceHosts,
+  validateDefunct,
+  validatePreviousHosts,
+  validateTrackerUrl,
 } from "@/data/tracker-validation-rules"
 import { ALL_TRACKERS } from "@/data/trackers"
-import { DEFAULT_API_PATHS, VALID_PLATFORM_TYPES } from "@/lib/adapters/constants"
 import { isValidHex } from "@/lib/validators"
 
 const VALID_PLATFORMS = [...VALID_PLATFORM_TYPES, "custom"]
@@ -41,6 +46,7 @@ function validate(slugFilter?: string[]): TrackerResult[] {
   const dupeSlugs = allSlugs.filter((s: string, i: number) => allSlugs.indexOf(s) !== i)
   const allUrls = ALL_TRACKERS.map((t: TrackerRegistryEntry) => normalizeTrackerUrl(t.url))
   const dupeUrls = allUrls.filter((u: string, i: number) => allUrls.indexOf(u) !== i)
+  const sharedHosts = findSharedHosts(ALL_TRACKERS)
 
   const nonDraft = ALL_TRACKERS.filter((t: TrackerRegistryEntry) => !t.draft)
   const trackers = slugFilter
@@ -54,6 +60,12 @@ function validate(slugFilter?: string[]): TrackerResult[] {
     // ── Global duplication checks ─────────────────────────────────────
     if (dupeSlugs.includes(tracker.slug)) errors.push("Duplicate slug")
     if (dupeUrls.includes(normalizeTrackerUrl(tracker.url))) errors.push("Duplicate URL")
+    for (const { host, slugs } of sharedHosts) {
+      if (slugs.includes(tracker.slug)) {
+        const others = slugs.filter((s) => s !== tracker.slug).join(", ")
+        errors.push(`Host "${host}" is also claimed by ${others}`)
+      }
+    }
 
     // ── Required fields (errors) ──────────────────────────────────────
     if (!SLUG_RE.test(tracker.slug)) errors.push("Invalid slug format")
@@ -68,16 +80,13 @@ function validate(slugFilter?: string[]): TrackerResult[] {
           `apiPath "${tracker.apiPath}" does not match platform "${tracker.platform}" (expected "${expected}")`
         )
       }
-    }
-    if (!/^https:\/\//.test(tracker.url)) {
-      errors.push("URL must use https://")
-    } else {
-      try {
-        new URL(tracker.url)
-      } catch {
-        errors.push("Invalid URL format")
+      if (!tracker.apiPath.startsWith("/")) {
+        errors.push(
+          `apiPath "${tracker.apiPath}" must be relative and start with "/", because an off-domain API host belongs in the adapter, not the registry`
+        )
       }
     }
+    errors.push(...validateTrackerUrl(tracker.url))
     if (isEmpty(tracker.contentCategories)) {
       errors.push("Missing contentCategories")
     } else {
@@ -146,6 +155,24 @@ function validate(slugFilter?: string[]): TrackerResult[] {
     if (dupeCats.length > 0)
       errors.push(`Duplicate categories: ${[...new Set(dupeCats)].join(", ")}`)
 
+    // ── User class ladder (mirrors tracker-registry.test.ts) ──────────
+    // tsx does not type check, so a contributor entry that omits the field
+    // reaches this loop as undefined.
+    const userClasses = tracker.userClasses ?? []
+    const seenClasses = new Set<string>()
+    const dupeClasses = new Set<string>()
+    for (const cls of userClasses) {
+      const key = cls.name.toLowerCase()
+      if (seenClasses.has(key)) dupeClasses.add(cls.name)
+      else seenClasses.add(key)
+    }
+    if (dupeClasses.size > 0) errors.push(`Duplicate user classes: ${[...dupeClasses].join(", ")}`)
+    // A ladder whose every class is flagged drops the tracker out of the Ranks
+    // section with no signal on the page.
+    if (userClasses.length > 0 && !userClasses.some((c) => !c.outsideLadder)) {
+      errors.push("userClasses must include at least one class without outsideLadder")
+    }
+
     if (tracker.color && !isValidHex(tracker.color)) {
       errors.push(`Invalid hex color "${tracker.color}"`)
     }
@@ -189,7 +216,7 @@ function validate(slugFilter?: string[]): TrackerResult[] {
     ] as const
     for (const field of CANONICAL_FIELDS) {
       if (!(field in obj)) {
-        errors.push(`Missing canonical field "${field}" — all fields must be explicitly present`)
+        errors.push(`Missing canonical field "${field}", all fields must be explicitly present`)
       }
     }
 
@@ -212,6 +239,15 @@ function validate(slugFilter?: string[]): TrackerResult[] {
     if (tracker.profileUrlPattern && !tracker.supportsTransitPapers) {
       warnings.push("profileUrlPattern defined but supportsTransitPapers is not true")
     }
+
+    // ── Defunct validation ────────────────────────────────────────────
+    const defunct = validateDefunct(tracker)
+    errors.push(...defunct.errors)
+    warnings.push(...defunct.warnings)
+
+    // ── Announce and previous hosts ───────────────────────────────────
+    errors.push(...validateAnnounceHosts(tracker))
+    errors.push(...validatePreviousHosts(tracker))
 
     // ── Warn-level fields ─────────────────────────────────────────────
     if (isEmpty(tracker.abbreviation)) warnings.push("Missing abbreviation")

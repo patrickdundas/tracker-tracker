@@ -2,6 +2,7 @@
 "use client"
 
 import type { EChartsOption } from "echarts"
+import { getComplementaryColor } from "@/lib/color-utils"
 import { bytesToGiB } from "@/lib/formatters"
 import type { Snapshot } from "@/types/api"
 import { ChartECharts } from "./lib/ChartECharts"
@@ -15,6 +16,9 @@ import {
   fmtNum,
   yAxisAutoRange,
 } from "./lib/chart-helpers"
+import { OutageBandLegend } from "./lib/OutageBandLegend"
+import { useOutageBands } from "./lib/OutageBandsProvider"
+import { appendOutageBandSeries, polledAtRange } from "./lib/outage-bands"
 import {
   CHART_THEME,
   chartAxisLabel,
@@ -24,7 +28,6 @@ import {
   chartLegend,
   chartTooltip,
   chartTooltipHeader,
-  downloadSeriesColor,
   escHtml,
   formatChartTimestamp,
 } from "./lib/theme"
@@ -60,10 +63,7 @@ function buildOption(
   }
 
   const dotSize = adaptiveDotSize(snapshots.length)
-  // Downloaded series uses the app-wide semantic download color rather than a
-  // hue-rotated complement of the tracker color (complements produced clashing
-  // neon hues, e.g. magenta against a green tracker).
-  const complementColor = downloadSeriesColor(accentColor)
+  const complementColor = getComplementaryColor(accentColor)
 
   // Scrubber is useless (and renders oversized) with ≤ 2 data points
   const hasEnoughData = showDataZoom && snapshots.length > 2
@@ -141,11 +141,14 @@ function buildOption(
         lineStyle: {
           color: accentColor,
           width: 2,
+          shadowColor: accentColor,
+          shadowBlur: 8,
         },
         areaStyle: buildGlowAreaStyle(accentColor),
         emphasis: {
           lineStyle: {
-            width: 3,
+            shadowBlur: 16,
+            shadowColor: accentColor,
           },
         },
       },
@@ -161,11 +164,14 @@ function buildOption(
         lineStyle: {
           color: complementColor,
           width: 2,
+          shadowColor: complementColor,
+          shadowBlur: 8,
         },
         areaStyle: buildGlowAreaStyle(complementColor, 0.2),
         emphasis: {
           lineStyle: {
-            width: 3,
+            shadowBlur: 16,
+            shadowColor: complementColor,
           },
         },
       },
@@ -179,17 +185,27 @@ function UploadDownloadChart({
   height = 400,
   showDataZoom = false,
 }: UploadDownloadChartProps) {
+  // Tracker snapshots. App bands only.
+  const outages = useOutageBands("tracker")
+
   if (snapshots.length === 0) {
     return (
-      <ChartEmptyState height={height} message="No snapshot data yet. Waiting for first poll..." />
+      <ChartEmptyState height={height} message="No snapshot data yet. Waiting for first poll…" />
     )
   }
 
   return (
-    <ChartECharts
-      option={buildOption(snapshots, accentColor, showDataZoom)}
-      style={{ height, width: "100%" }}
-    />
+    <div className="flex flex-col gap-1">
+      <ChartECharts
+        option={appendOutageBandSeries(
+          buildOption(snapshots, accentColor, showDataZoom),
+          outages,
+          polledAtRange(snapshots)
+        )}
+        style={{ height, width: "100%" }}
+      />
+      <OutageBandLegend bands={outages} range={polledAtRange(snapshots)} />
+    </div>
   )
 }
 

@@ -5,8 +5,8 @@ import type { TrackerRegistryEntry } from "@/data/tracker-registry"
 export const digitalcore: TrackerRegistryEntry = {
   // ── Identity ────────────────────────────────────────────────────────
   slug: "digitalcore",
-  name: "DigitalCore",
-  abbreviation: "DC",
+  name: "DigitalCore.Club",
+  abbreviation: "DCC",
   url: "https://digitalcore.club",
   description:
     "Scene-oriented 0day/general tracker with 1.5M+ torrents. Movies, TV, music, apps, games, ebooks.",
@@ -56,9 +56,21 @@ export const digitalcore: TrackerRegistryEntry = {
       requirements:
         "Age ≥ 730 days, upload ≥ 20 TiB, ratio ≥ 20.0. 10 extra invites, 10 extra request slots",
     },
-    { name: "Uploader", requirements: "Staff-granted for high-volume uploaders" },
-    { name: "Titan", requirements: "Staff-granted — highest community honor" },
-    { name: "VIP", requirements: "Staff-granted for significant contributions or donation" },
+    {
+      name: "Uploader",
+      requirements: "Staff-granted for high-volume uploaders",
+      outsideLadder: "above",
+    },
+    {
+      name: "Titan",
+      requirements: "Staff-granted. Highest community honor",
+      outsideLadder: "above",
+    },
+    {
+      name: "VIP",
+      requirements: "Staff-granted for significant contributions or donation",
+      outsideLadder: "above",
+    },
   ],
   releaseGroups: [],
   bannedGroups: [],
@@ -91,12 +103,12 @@ export const digitalcore: TrackerRegistryEntry = {
       "",
       "## Account Inactivity",
       "",
-      "- Must remain active — inactive accounts are disabled",
+      "- Must remain active. Inactive accounts are disabled",
       "",
       "## General",
       "",
       "- One account per person per lifetime",
-      "- Torrent files are unique to you — do not share or use with debrid services",
+      "- Torrent files are unique to you. Do not share or use with debrid services",
       "- Cross-seeding is allowed",
       "- VPNs are allowed (bind to torrent client only recommended)",
       "- No buying/selling invites",

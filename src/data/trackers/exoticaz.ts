@@ -29,15 +29,23 @@ export const exoticaz: TrackerRegistryEntry = {
 
   // ── Community ───────────────────────────────────────────────────────
   userClasses: [
-    { name: "Banned", requirements: "Violated site rules" },
-    { name: "Leech", requirements: "Ratio below 1.0. 1 download per 7 days, 1 week old+ only" },
+    { name: "Banned", requirements: "Violated site rules", outsideLadder: "below" },
+    {
+      name: "Leech",
+      requirements: "Ratio below 1.0. 1 download per 7 days, 1 week old+ only",
+      outsideLadder: "below",
+    },
     {
       name: "Newbie",
       requirements: "New user. 5 downloads/day, 1 week old+ only. No uploads or RSS",
     },
     { name: "Member", requirements: "5 GB upload, ratio >= 1.0, 7+ days. 50 downloads/day" },
-    { name: "V.I.P.", requirements: "Donor/distinguished. 100 downloads/day" },
-    { name: "Uploader", requirements: "Staff promoted. 200 downloads/day" },
+    {
+      name: "V.I.P.",
+      requirements: "Donor/distinguished. 100 downloads/day",
+      outsideLadder: "above",
+    },
+    { name: "Uploader", requirements: "Staff promoted. 200 downloads/day", outsideLadder: "above" },
   ],
   releaseGroups: [],
   bannedGroups: [],
@@ -68,7 +76,7 @@ export const exoticaz: TrackerRegistryEntry = {
       "- **50 GB and over:** Complex logarithmic formula (larger torrents = diminishing time increase).",
       "- **Alternatively:** Seed until you reach 0.9 ratio on that torrent.",
       "- **Partial downloads (10%+ downloaded):** Must seed back 90% of what you downloaded, or seed for 60 days.",
-      "- **Under 10% downloaded:** No H&R penalty — you can delete it.",
+      "- **Under 10% downloaded:** No H&R penalty. You can delete it.",
       "- H&R can be cleared with **bonus points** at 10 BP per hour of seeding time owed.",
       "- Re-downloaded torrents must be seeded again.",
       "",
@@ -89,7 +97,7 @@ export const exoticaz: TrackerRegistryEntry = {
   // ── Status ──────────────────────────────────────────────────────────
   warning: true,
   warningNote:
-    "Unverified! HTML structure assumed identical to AvistaZ but not tested against a live account.",
+    "Unverified. HTML structure assumed identical to AvistaZ but not tested against a live account.",
 
   // ── Flags ───────────────────────────────────────────────────────────
   draft: false,

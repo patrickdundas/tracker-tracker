@@ -214,8 +214,8 @@ export function SecurityPoliciesSection({
           minutes
         </Checkbox>
         <Paragraph className="ml-8">
-          Temporarily locks the login page after consecutive failed attempts. Protects against
-          brute-force attacks. The lockout resets on successful login.
+          Locks the login page for a while after consecutive failed attempts. A successful login
+          resets the count.
         </Paragraph>
         <SaveDiscardBar
           dirty={lockoutDirty}
@@ -255,10 +255,7 @@ export function SecurityPoliciesSection({
           />{" "}
           days
         </Checkbox>
-        <Paragraph className="ml-8">
-          Automatically prunes historical snapshot data older than the configured period. Reduces
-          what&apos;s stored on disk.
-        </Paragraph>
+        <Paragraph className="ml-8">Deletes snapshot history older than this period.</Paragraph>
         {databaseSize && (
           <p className="text-xs font-mono text-tertiary ml-8">
             Current database size: {databaseSize}
@@ -335,7 +332,7 @@ export function SecurityPoliciesSection({
           autoLogoutMinutes === 0 && (
             <Notice
               variant="warn"
-              message="All values are zero — auto-logout is effectively disabled."
+              message="All values are zero, so auto-logout is effectively disabled."
               className="ml-8"
             />
           )}

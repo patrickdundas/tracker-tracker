@@ -4,7 +4,13 @@
 
 import { eq } from "drizzle-orm"
 import { NextResponse } from "next/server"
-import { authenticate, decodeKey, parseRouteId, type RouteContext } from "@/lib/api-helpers"
+import {
+  authenticate,
+  decodeKey,
+  parseRouteId,
+  type RouteContext,
+  refuseIfOutboundDisabled,
+} from "@/lib/api-helpers"
 import { db } from "@/lib/db"
 import { notificationTargets } from "@/lib/db/schema"
 import { log } from "@/lib/logger"
@@ -15,6 +21,8 @@ import { type DiscordConfig, isDiscordConfig } from "@/lib/notifications/types"
 export async function POST(_req: Request, { params }: RouteContext) {
   const auth = await authenticate()
   if (auth instanceof NextResponse) return auth
+  const refusal = refuseIfOutboundDisabled()
+  if (refusal) return refusal
 
   const id = await parseRouteId(params, "notification target ID")
   if (id instanceof NextResponse) return id
@@ -35,15 +43,21 @@ export async function POST(_req: Request, { params }: RouteContext) {
   try {
     const raw = decryptNotificationConfig(target, key)
     if (!isDiscordConfig(raw)) {
-      return NextResponse.json({ error: "Invalid notification config shape" }, { status: 422 })
+      return NextResponse.json(
+        { error: "Stored webhook URL can't be read. Enter it again in this target's settings" },
+        { status: 422 }
+      )
     }
     config = raw
   } catch {
     log.error(
       { route: "POST /api/notifications/[id]/test", targetId: id },
-      "notification test failed — config decrypt error"
+      "notification test failed: config decrypt error"
     )
-    return NextResponse.json({ error: "Failed to decrypt notification config" }, { status: 422 })
+    return NextResponse.json(
+      { error: "Stored webhook URL can't be read. Enter it again in this target's settings" },
+      { status: 422 }
+    )
   }
 
   const testEmbed = {

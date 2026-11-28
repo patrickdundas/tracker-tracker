@@ -6,8 +6,7 @@
 //   selectActiveTrackers  (useDashboardData.ts)
 //   selectClientsForAlerts (useDashboardData.ts)
 //
-// These selectors are passed to TanStack Query's `select` option. They must be
-// pure: same input always produces the same output, no side effects.
+// These selectors are passed to TanStack Query's `select` option. They must be pure.
 
 import { describe, expect, it } from "vitest"
 import { selectClientIdName } from "@/components/dashboard/FleetDashboard"
@@ -28,7 +27,9 @@ function makeClient(overrides: Partial<SafeDownloadClient> = {}): SafeDownloadCl
     host: "localhost",
     port: 8080,
     useSsl: false,
+    authMethod: "password",
     hasCredentials: true,
+    hasUrlPath: false,
     pollIntervalSeconds: 300,
     isDefault: false,
     crossSeedTags: [],
@@ -46,7 +47,10 @@ function makeTracker(overrides: Partial<TrackerSummary> = {}): TrackerSummary {
     id: 1,
     name: "Tracker A",
     baseUrl: "https://example.com",
+    registrySlug: null,
     platformType: "unit3d",
+    linked: true,
+    duplicateOf: null,
     isActive: true,
     lastPolledAt: null,
     lastError: null,
@@ -57,6 +61,7 @@ function makeTracker(overrides: Partial<TrackerSummary> = {}): TrackerSummary {
     color: "#00d4ff",
     qbtTag: null,
     mouseholeUrl: null,
+    hasMouseholeToken: false,
     hideUnreadBadges: false,
     useProxy: false,
     countCrossSeedUnsatisfied: false,
@@ -207,11 +212,17 @@ describe("selectActiveTrackers", () => {
 // ---------------------------------------------------------------------------
 
 describe("selectClientsForAlerts", () => {
-  it("narrows each client to only id, name, enabled, lastError", () => {
+  it("narrows each client to only id, name, enabled, lastError, errorSince", () => {
     const clients = [makeClient({ id: 1, name: "Local", enabled: true, lastError: null })]
     const result = selectClientsForAlerts(clients)
-    expect(result[0]).toStrictEqual({ id: 1, name: "Local", enabled: true, lastError: null })
-    expect(Object.keys(result[0])).toHaveLength(4)
+    expect(result[0]).toStrictEqual({
+      id: 1,
+      name: "Local",
+      enabled: true,
+      lastError: null,
+      errorSince: null,
+    })
+    expect(Object.keys(result[0])).toHaveLength(5)
   })
 
   it("strips all other fields (host, port, lastPolledAt, etc.)", () => {
@@ -221,6 +232,7 @@ describe("selectClientsForAlerts", () => {
         name: "Remote",
         enabled: false,
         lastError: "connection refused",
+        errorSince: "2024-01-02T00:00:00.000Z",
         host: "192.168.1.100",
         port: 9090,
         lastPolledAt: "2024-01-01T00:00:00.000Z",
@@ -230,11 +242,13 @@ describe("selectClientsForAlerts", () => {
     expect(result[0]).not.toHaveProperty("host")
     expect(result[0]).not.toHaveProperty("port")
     expect(result[0]).not.toHaveProperty("lastPolledAt")
+    // errorSince tells an outage from a deep-poll failure on a reachable client.
     expect(result[0]).toStrictEqual({
       id: 2,
       name: "Remote",
       enabled: false,
       lastError: "connection refused",
+      errorSince: "2024-01-02T00:00:00.000Z",
     })
   })
 

@@ -11,7 +11,7 @@ import { authenticate, parseJsonBody } from "@/lib/api-helpers"
 import { clearSession, verifyPassword } from "@/lib/auth"
 import { generateSalt } from "@/lib/crypto"
 import { db } from "@/lib/db"
-import { appSettings, downloadClients, trackers } from "@/lib/db/schema"
+import { appSettings, downloadClients, prowlarrInstances, trackers } from "@/lib/db/schema"
 import { errMsg } from "@/lib/error-utils"
 import { PASSWORD_MAX } from "@/lib/limits"
 import { log } from "@/lib/logger"
@@ -37,7 +37,7 @@ export async function POST(request: Request) {
 
   const valid = await verifyPassword(settings.passwordHash, password)
   if (!valid) {
-    log.warn({ route: "POST /api/settings/lockdown" }, "lockdown rejected — incorrect password")
+    log.warn({ route: "POST /api/settings/lockdown" }, "lockdown rejected: incorrect password")
     return NextResponse.json({ error: "Incorrect password" }, { status: 401 })
   }
 
@@ -54,6 +54,14 @@ export async function POST(request: Request) {
       // 2. Revoke all tracker API tokens
       await tx.update(trackers).set({
         encryptedApiToken: "LOCKDOWN_REVOKED",
+        // NULL. This is deliberately NOT a "LOCKDOWN_REVOKED" marker. The marker
+        // above exists only because encrypted_api_token is NOT NULL and needs some
+        // string; it is also the exact value that once sailed past a truthiness
+        // guard into decrypt(). This column is nullable precisely so the revoked
+        // state needs no sentinel, and recover.cjs already reads NULL as
+        // "nothing to re-key" via isPlaintextSentinel().
+        encryptedCredentials: null,
+        encryptedMouseholeToken: null,
         isActive: false,
         lastError: "Emergency lockdown: API token revoked",
         updatedAt: now,
@@ -63,8 +71,21 @@ export async function POST(request: Request) {
       await tx.update(downloadClients).set({
         encryptedUsername: "",
         encryptedPassword: "",
+        encryptedApiKey: "",
+        encryptedUrlPath: "",
+        // Back to the mode whose credentials the UI prompts for after a
+        // lockdown; leaving "apikey" here would describe a key that is gone.
+        authMethod: "password",
         enabled: false,
         lastError: "Emergency lockdown: credentials revoked",
+        updatedAt: now,
+      })
+
+      // 3b. Revoke the Prowlarr API keys. NULL, never a marker string.
+      await tx.update(prowlarrInstances).set({
+        encryptedApiKey: null,
+        enabled: false,
+        lastError: "Emergency lockdown: API key revoked",
         updatedAt: now,
       })
 
@@ -77,7 +98,6 @@ export async function POST(request: Request) {
           totpBackupCodes: null,
           encryptedProxyPassword: null,
           encryptedBackupPassword: null,
-          encryptedPtpimgApiKey: null,
           encryptedOeimgApiKey: null,
           encryptedImgbbApiKey: null,
           username: null,

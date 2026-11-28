@@ -1,9 +1,8 @@
 // src/lib/dashboard.ts
 //
-// Functions: computeAggregateStats, computeAlerts, detectRankChanges, fetchDismissedKeys,
-// postDismissAlert, deleteAllDismissed, computeSystemAlerts
+// Functions: remapAlertKey, computeAggregateStats, computeAlerts, detectRankChanges,
+// fetchDismissedKeys, postDismissAlert, computeSystemAlerts
 
-import { findRegistryEntry } from "@/data/tracker-registry"
 import { formatDateTime, formatRatio, formatTimeAgo } from "@/lib/formatters"
 import { isRedacted } from "@/lib/privacy"
 import {
@@ -12,6 +11,8 @@ import {
   checkTrackerError,
   checkZeroSeeding,
 } from "@/lib/tracker-events"
+import { canLink, isRetryingPause, resolveRequiredRatio } from "@/lib/tracker-status"
+import { compareVersions } from "@/lib/version"
 import type { Snapshot, TrackerSummary } from "@/types/api"
 
 // ---------------------------------------------------------------------------
@@ -25,6 +26,14 @@ export interface AggregateStats {
   avgRatio: number | null
   totalSeeding: number
   totalLeeching: number
+  // Hit & runs are summed only over trackers whose adapter reports the count.
+  // Seeding and leeching read a missing value as zero; this one must not, or a
+  // fleet where nothing reports the field shows "0" and reads as clean. The
+  // reporter count is what lets the card tell unknown from a measured zero.
+  totalHitAndRuns: number
+  hitAndRunReportingTrackers: number
+  /** Trackers with at least one hit & run, highest count first. */
+  trackersWithHitAndRuns: { name: string; count: number }[]
 }
 
 export const VALID_ALERT_TYPES = new Set([
@@ -39,10 +48,51 @@ export const VALID_ALERT_TYPES = new Set([
   "update-available",
   "backup-failed",
   "client-error",
+  "client-warning",
   "retention-unconfigured",
 ] as const)
 
 export type AlertType = typeof VALID_ALERT_TYPES extends Set<infer T> ? T : never
+
+// The id an alert's key carries right after `${type}-`, so a restore can move it
+// to the restored row's id. A new alert type has to name one here.
+/** @internal Used by tests. */
+export const ALERT_KEY_ID: Record<AlertType, "tracker" | "client" | null> = {
+  error: "tracker",
+  "poll-paused": "tracker",
+  "ratio-danger": "tracker",
+  "stale-data": "tracker",
+  "rank-change": "tracker",
+  "zero-seeding": "tracker",
+  warned: "tracker",
+  anniversary: "tracker",
+  "update-available": null,
+  "backup-failed": null,
+  "client-error": "client",
+  "client-warning": "client",
+  "retention-unconfigured": null,
+}
+
+/**
+ * The key with its tracker or client id swapped for the restored row's id, or
+ * null when that row is not in the backup. Keys of a type with no id, or of a
+ * type this version does not know, come back unchanged.
+ */
+export function remapAlertKey(
+  key: string,
+  type: string,
+  ids: { tracker: ReadonlyMap<number, number>; client: ReadonlyMap<number, number> }
+): string | null {
+  // The type comes from the backup file, so an inherited name like "constructor"
+  // must not count as a known type
+  const kind = Object.hasOwn(ALERT_KEY_ID, type) ? ALERT_KEY_ID[type as AlertType] : null
+  if (!kind) return key
+  const rest = key.startsWith(`${type}-`) ? key.slice(type.length + 1) : ""
+  const id = /^\d+(?=-|$)/.exec(rest)?.[0]
+  if (id === undefined) return null
+  const newId = ids[kind].get(Number(id))
+  return newId === undefined ? null : `${type}-${newId}${rest.slice(id.length)}`
+}
 
 export interface DashboardAlert {
   key: string
@@ -64,16 +114,27 @@ export function computeAggregateStats(trackers: TrackerSummary[]): AggregateStat
   let totalDownloaded = BigInt(0)
   let totalSeeding = 0
   let totalLeeching = 0
+  let totalHitAndRuns = 0
+  let hitAndRunReportingTrackers = 0
+  const trackersWithHitAndRuns: AggregateStats["trackersWithHitAndRuns"] = []
 
   for (const tracker of trackers) {
     if (!tracker.latestStats) continue
-    const { uploadedBytes, downloadedBytes, seedingCount, leechingCount } = tracker.latestStats
+    const { uploadedBytes, downloadedBytes, seedingCount, leechingCount, hitAndRuns } =
+      tracker.latestStats
 
     totalUploaded += uploadedBytes ? BigInt(uploadedBytes) : BigInt(0)
     totalDownloaded += downloadedBytes ? BigInt(downloadedBytes) : BigInt(0)
     totalSeeding += seedingCount ?? 0
     totalLeeching += leechingCount ?? 0
+
+    if (hitAndRuns != null) {
+      hitAndRunReportingTrackers++
+      totalHitAndRuns += hitAndRuns
+      if (hitAndRuns > 0) trackersWithHitAndRuns.push({ name: tracker.name, count: hitAndRuns })
+    }
   }
+  trackersWithHitAndRuns.sort((a, b) => b.count - a.count)
 
   const totalBuffer = totalUploaded - totalDownloaded
   const avgRatio =
@@ -86,6 +147,9 @@ export function computeAggregateStats(trackers: TrackerSummary[]): AggregateStat
     avgRatio,
     totalSeeding,
     totalLeeching,
+    totalHitAndRuns,
+    hitAndRunReportingTrackers,
+    trackersWithHitAndRuns,
   }
 }
 
@@ -103,14 +167,33 @@ export function computeAlerts(trackers: TrackerSummary[]): DashboardAlert[] {
       tracker.pausedAt,
       tracker.userPausedAt
     )
-    if (paused && !pausedByUser) {
+    // An unlinked row takes the pause alert's slot, a user-paused one too. Like
+    // a pause it can't be dismissed, since linking, archiving or deleting is the fix.
+    if (!tracker.linked) {
       alerts.push({
         key: `poll-paused-${tracker.id}`,
         type: "poll-paused",
         trackerId: tracker.id,
         trackerName: tracker.name,
         trackerColor: tracker.color,
-        message: "Polling paused after repeated failures — check API key and resume",
+        message: tracker.duplicateOf
+          ? `Another of your trackers already uses ${tracker.duplicateOf}. Archive or delete this one`
+          : canLink(tracker)
+            ? "Not in the tracker list, so it isn't polled. Link, archive or delete it"
+            : "Not in the tracker list, so it isn't polled. Archive or delete it",
+        timestamp: tracker.pausedAt ?? tracker.userPausedAt ?? undefined,
+        dismissible: false,
+      })
+    } else if (paused && !pausedByUser) {
+      alerts.push({
+        key: `poll-paused-${tracker.id}`,
+        type: "poll-paused",
+        trackerId: tracker.id,
+        trackerName: tracker.name,
+        trackerColor: tracker.color,
+        message: isRetryingPause(tracker)
+          ? "Tracker unreachable. Polling is paused and retries on its own"
+          : "Polling paused after repeated failures. Check the API key and resume",
         timestamp: tracker.pausedAt ?? undefined,
         dismissible: false,
       })
@@ -128,10 +211,15 @@ export function computeAlerts(trackers: TrackerSummary[]): DashboardAlert[] {
       })
     }
 
+    // An unlinked row isn't polled, so the ratio, stale, seeding and warning
+    // alerts below would only repeat its last snapshot. They skip it.
+
     // --- Ratio danger ---
-    const registryEntry = findRegistryEntry(tracker.baseUrl)
-    const minimumRatio = registryEntry?.rules?.minimumRatio
-    if (checkRatioBelowMinimum(tracker.latestStats?.ratio, minimumRatio)) {
+    // Same resolution the health tiers use: live requiredRatio first, registry
+    // minimumRatio second. Keeps the alert from contradicting the health badge.
+    const minimumRatio =
+      resolveRequiredRatio(tracker.latestStats?.requiredRatio, tracker) ?? undefined
+    if (tracker.linked && checkRatioBelowMinimum(tracker.latestStats?.ratio, minimumRatio)) {
       alerts.push({
         key: `ratio-danger-${tracker.id}`,
         type: "ratio-danger",
@@ -144,10 +232,10 @@ export function computeAlerts(trackers: TrackerSummary[]): DashboardAlert[] {
       })
     }
 
-    // --- Stale data (skip if paused — staleness is expected) ---
-    if (!tracker.pausedAt && !tracker.userPausedAt && tracker.lastPolledAt) {
+    // --- Stale data (skip if paused: staleness is expected) ---
+    if (tracker.linked && !tracker.pausedAt && !tracker.userPausedAt && tracker.lastPolledAt) {
       const lastPolled = new Date(tracker.lastPolledAt)
-      const thresholdMs = 2 * 60 * 60 * 1000 // 2 hours
+      const thresholdMs = 2 * 60 * 60 * 1000
       const ageMs = Date.now() - lastPolled.getTime()
       if (ageMs > thresholdMs) {
         alerts.push({
@@ -164,21 +252,21 @@ export function computeAlerts(trackers: TrackerSummary[]): DashboardAlert[] {
     }
 
     // --- Zero seeding ---
-    if (checkZeroSeeding(tracker.latestStats?.seedingCount, tracker.isActive)) {
+    if (tracker.linked && checkZeroSeeding(tracker.latestStats?.seedingCount, tracker.isActive)) {
       alerts.push({
         key: `zero-seeding-${tracker.id}`,
         type: "zero-seeding",
         trackerId: tracker.id,
         trackerName: tracker.name,
         trackerColor: tracker.color,
-        message: "Seeding 0 torrents — no active seeds",
+        message: "Seeding 0 torrents, no active seeds",
         timestamp: tracker.lastPolledAt ?? undefined,
         dismissible: true,
       })
     }
 
     // --- Warned by tracker ---
-    if (tracker.latestStats?.warned === true) {
+    if (tracker.linked && tracker.latestStats?.warned === true) {
       alerts.push({
         key: `warned-${tracker.id}`,
         type: "warned",
@@ -239,12 +327,10 @@ export function detectRankChanges(
       // Skip if no group data or redacted (privacy mode)
       if (!current.group || !previous.group) continue
       if (isRedacted(current.group) || isRedacted(previous.group)) continue
-      // Skip if same group
       if (current.group === previous.group) continue
 
-      // Found a rank change. check freshness
       const changeTime = new Date(current.polledAt).getTime()
-      if (changeTime < cutoff) break // Older than freshness window, stop looking
+      if (changeTime < cutoff) break
 
       alerts.push({
         key: `rank-change-${t.id}-${current.group}`,
@@ -295,18 +381,6 @@ export async function postDismissAlert(key: string, type: string): Promise<boole
   }
 }
 
-export async function deleteAllDismissed(): Promise<boolean> {
-  try {
-    const res = await fetch("/api/alerts/dismissed", {
-      method: "DELETE",
-      signal: AbortSignal.timeout(5000),
-    })
-    return res.ok
-  } catch {
-    return false
-  }
-}
-
 // ---------------------------------------------------------------------------
 // computeSystemAlerts
 // ---------------------------------------------------------------------------
@@ -315,15 +389,24 @@ export interface SystemAlertData {
   latestVersion?: string
   currentVersion: string
   failedBackups: { createdAt: string }[]
-  clients: { id: number; name: string; enabled: boolean; lastError: string | null }[]
+  clients: {
+    id: number
+    name: string
+    enabled: boolean
+    lastError: string | null
+    errorSince: string | null
+  }[]
   snapshotRetentionDays: number | null
+  /** True once the first-run retention prompt was answered; null days is then a choice. */
+  retentionAnswered?: boolean
 }
 
 export function computeSystemAlerts(data: SystemAlertData): DashboardAlert[] {
   const alerts: DashboardAlert[] = []
 
-  // Update available
-  if (data.latestVersion && data.latestVersion !== data.currentVersion) {
+  // Update available. A semver compare rather than inequality, so a build
+  // running ahead of the latest GitHub Release is not offered the older one.
+  if (data.latestVersion && compareVersions(data.currentVersion, data.latestVersion) > 0) {
     alerts.push({
       key: `update-available-${data.latestVersion}`,
       type: "update-available",
@@ -350,23 +433,28 @@ export function computeSystemAlerts(data: SystemAlertData): DashboardAlert[] {
     })
   }
 
-  // DL Client errors (non-dismissible)
+  // DL client errors. errorSince is the heartbeat's outage clock. A lastError
+  // without it is a deep-poll failure on a client that still answers, so it
+  // warns rather than reading as down, and only the warning can be dismissed.
   for (const client of data.clients) {
     if (client.enabled && client.lastError) {
+      const isDown = !!client.errorSince
+      const type: AlertType = isDown ? "client-error" : "client-warning"
       alerts.push({
-        key: `client-error-${client.id}`,
-        type: "client-error",
+        key: `${type}-${client.id}`,
+        type,
         trackerId: null,
         trackerName: client.name,
-        trackerColor: "var(--color-danger)",
+        trackerColor: isDown ? "var(--color-danger)" : "var(--color-warn)",
         message: client.lastError,
-        dismissible: false,
+        dismissible: !isDown,
       })
     }
   }
 
-  // Snapshot retention unconfigured
-  if (data.snapshotRetentionDays === null) {
+  // Snapshot retention unconfigured. Suppressed once the prompt was answered:
+  // a user who chose keep-forever does not need reminding of their own choice.
+  if (data.snapshotRetentionDays === null && !data.retentionAnswered) {
     alerts.push({
       key: "retention-unconfigured",
       type: "retention-unconfigured",
@@ -374,7 +462,7 @@ export function computeSystemAlerts(data: SystemAlertData): DashboardAlert[] {
       trackerName: "System",
       trackerColor: "var(--color-warn)",
       message:
-        "Snapshot retention is not configured — database and backups will grow indefinitely. Configure in Settings > Security.",
+        "Snapshot retention is not configured, so database and backups will grow indefinitely. Configure in Settings > Security.",
       dismissible: true,
     })
   }

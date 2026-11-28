@@ -1,6 +1,7 @@
 // src/lib/download-clients/__tests__/client-parse.test.ts
 
 import { describe, expect, it, vi } from "vitest"
+import { log } from "@/lib/logger"
 import { parseCachedTorrents } from "../qbt/transport"
 
 // Silence the warn calls that parseCachedTorrents makes on failure paths
@@ -103,6 +104,39 @@ describe("parseCachedTorrents", () => {
     })
   })
 
+  // slimTorrentForCache now stores a derived announce host as `tracker` (issue #152).
+  // Rows written before that change have no such key, and they stay in the jsonb
+  // column until the scheduler's next successful deep poll rewrites them. They must
+  // keep parsing, isQbtTorrent spot-checks hash/name/state/size/ratio only, so the
+  // new field is not part of the validated shape in either direction.
+  describe("cached rows predating the stored announce host", () => {
+    it("parses an old row that has no tracker key at all", () => {
+      const { tracker: _omitted, ...oldRow } = VALID_TORRENT
+      expect(oldRow).not.toHaveProperty("tracker")
+
+      const result = parseCachedTorrents([oldRow])
+      expect(result).toHaveLength(1)
+      expect(result[0].hash).toBe("abc123def456")
+      // Attribution degrades to tag-only for this row rather than failing.
+      expect(result[0].tracker).toBeUndefined()
+    })
+
+    it("parses a mixed array of old and new rows", () => {
+      const { tracker: _omitted, ...oldRow } = VALID_TORRENT
+      const newRow = { ...VALID_TORRENT_2, tracker: "example.com" }
+
+      const result = parseCachedTorrents([oldRow, newRow])
+      expect(result).toHaveLength(2)
+    })
+
+    it("accepts a row carrying the derived host as its first element", () => {
+      const newRow = { ...VALID_TORRENT, tracker: "lst.gg" }
+      const result = parseCachedTorrents([newRow])
+      expect(result).toHaveLength(1)
+      expect(result[0].tracker).toBe("lst.gg")
+    })
+  })
+
   describe("valid JSON string", () => {
     it("parses a JSON string containing a valid torrent array", () => {
       const json = JSON.stringify([VALID_TORRENT])
@@ -126,6 +160,20 @@ describe("parseCachedTorrents", () => {
 
     it("returns [] for malformed JSON string", () => {
       expect(parseCachedTorrents("{not valid json}")).toEqual([])
+    })
+
+    it("logs the parse error's name, never its message", () => {
+      const warn = vi.mocked(log.warn)
+      warn.mockClear()
+      const raw = "must-not-be-logged"
+      // V8 quotes a short input in full in the message.
+      expect(() => JSON.parse(raw)).toThrow(raw)
+
+      expect(parseCachedTorrents(raw)).toEqual([])
+
+      expect(warn).toHaveBeenCalledOnce()
+      const [payload] = warn.mock.calls[0]
+      expect(payload).toEqual({ error: "SyntaxError" })
     })
 
     it("returns [] for a JSON string of a plain number", () => {
@@ -181,6 +229,19 @@ describe("parseCachedTorrents", () => {
     it("returns [] when first element is a plain string", () => {
       expect(parseCachedTorrents(["not-an-object"])).toEqual([])
     })
+
+    it("logs the element's type and field names, never its values", () => {
+      const warn = vi.mocked(log.warn)
+      warn.mockClear()
+      const bad = { ...VALID_TORRENT, hash: 123, name: "must-not-be-logged" }
+
+      parseCachedTorrents([bad])
+
+      expect(warn).toHaveBeenCalledOnce()
+      const [payload] = warn.mock.calls[0]
+      expect(payload).toEqual({ type: "object", keys: Object.keys(bad) })
+      expect(JSON.stringify(warn.mock.calls)).not.toContain("must-not-be-logged")
+    })
   })
 
   describe("non-array non-string inputs", () => {
@@ -195,7 +256,7 @@ describe("parseCachedTorrents", () => {
 
   describe("only first element checked", () => {
     it("returns all elements when first is valid, even if later elements are malformed", () => {
-      // parseCachedTorrents only validates index 0 — subsequent items pass through unchecked
+      // parseCachedTorrents only validates index 0, subsequent items pass through unchecked
       const malformed = { hash: "bad", missing_name: true }
       const result = parseCachedTorrents([VALID_TORRENT, malformed])
       expect(result).toHaveLength(2)

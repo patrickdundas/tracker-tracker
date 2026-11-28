@@ -9,20 +9,36 @@
 
 import "server-only"
 
-import { eq, isNotNull } from "drizzle-orm"
+import { eq } from "drizzle-orm"
+import { DEFAULT_TRACKER_COLOR } from "@/lib/constants"
 import { db } from "@/lib/db"
 import { downloadClients, trackers } from "@/lib/db/schema"
-import { isDecryptionError, sanitizeNetworkError } from "@/lib/error-utils"
+import {
+  CLIENT_CREDENTIALS_UNREADABLE_ERROR,
+  errMsg,
+  isUnreadableClientCredential,
+  sanitizeNetworkError,
+} from "@/lib/error-utils"
 import { parseTorrentTags } from "@/lib/fleet"
 import { computeFleetAggregation, type FleetAggregation } from "@/lib/fleet-aggregation"
-import { CLIENT_CONNECTION_COLUMNS } from "./credentials"
+import { log } from "@/lib/logger"
+import {
+  announceHostKeySet,
+  createTrackedTorrentPredicate,
+  resolveTorrentTracker,
+  trackerAnnounceKeys,
+  trackerHostKey,
+} from "@/lib/tracker-matching"
+import type { TagGroup } from "@/types/api"
+import { CLIENT_CONNECTION_COLUMNS, decryptClientUrlPath } from "./credentials"
 import { createAdapterForClient } from "./factory"
 import type { MergedResult } from "./fetch"
 import { fetchAndMergeTorrents } from "./fetch"
 import { aggregateCrossSeedTags, mergeTorrentLists, stampClientNames } from "./merge"
-import { buildBaseUrl, parseCachedTorrents } from "./qbt/transport"
+import { parseCachedTorrents } from "./qbt/transport"
 import { getFilteredTorrents, isStoreFresh, STORE_MAX_AGE_MS } from "./sync-store"
 import { type SlimTorrent, slimTorrentForCache } from "./transforms"
+import { buildBaseUrl } from "./transport"
 import type { TorrentRecord } from "./types"
 
 // ---------------------------------------------------------------------------
@@ -36,13 +52,17 @@ const FETCH_CLIENT_COLUMNS = {
   type: downloadClients.type,
 } as const
 
-/** Columns for cached reads (no credentials, includes connection info for sync store lookup). */
+/**
+ * Columns for cached reads. No login credentials, but the encrypted URL path,
+ * which is part of the sync store key along with the connection info.
+ */
 const CACHED_CLIENT_COLUMNS = {
   id: downloadClients.id,
   name: downloadClients.name,
   host: downloadClients.host,
   port: downloadClients.port,
   useSsl: downloadClients.useSsl,
+  encryptedUrlPath: downloadClients.encryptedUrlPath,
   crossSeedTags: downloadClients.crossSeedTags,
   cachedTorrentsAt: downloadClients.cachedTorrentsAt,
 } as const
@@ -56,6 +76,76 @@ function collectTags(rows: { qbtTag: string | null }[]): string[] {
         .map((t) => t.trim())
     ),
   ]
+}
+
+/** Everything the per-tracker matcher needs from a tracker row. */
+const TRACKER_MATCH_COLUMNS = {
+  id: trackers.id,
+  qbtTag: trackers.qbtTag,
+  baseUrl: trackers.baseUrl,
+  registrySlug: trackers.registrySlug,
+} as const
+
+type TrackerMatchRow = {
+  id: number
+  qbtTag: string | null
+  baseUrl: string
+  registrySlug: string | null
+}
+
+/** The two fields matching reads off a torrent, on both the live and cached shapes. */
+interface MatchableTorrent {
+  tags?: string | null
+  tracker?: string | null
+}
+
+/**
+ * Build the membership test for a single tracker: does this torrent belong to it?
+ *
+ * Deliberately two steps rather than a bare `resolveTorrentTracker` call:
+ *
+ *  1. The target's own tag admits the torrent outright. resolveTorrentTracker
+ *     returns one winner, so a torrent manually carrying two trackers' tags would
+ *     be credited to whichever tag comes first in its tag string and vanish from
+ *     the other tracker's tab. Checking the target's tag first keeps such a
+ *     torrent in both, exactly as the tag-only filter this replaces did.
+ *
+ *  2. Otherwise defer to resolveTorrentTracker across *all* trackers, which is
+ *     where the precedence lives: another tracker's explicit tag beats this
+ *     tracker's announce host. Without the full list, two trackers sharing an
+ *     announce host would both claim a torrent that one of them has tagged.
+ *
+ * Both steps compare case-insensitively (parseTorrentTags lowercases, and
+ * resolveTorrentTracker lowercases each side before comparing), so the warm
+ * store, the live fetch and the JSONB cache all agree on what matches.
+ */
+function trackerTorrentMatcher(
+  target: TrackerMatchRow,
+  allTrackers: TrackerMatchRow[]
+): (torrent: MatchableTorrent) => boolean {
+  const ownTag = target.qbtTag?.trim().toLowerCase() || null
+  const targetHosts = new Set(trackerAnnounceKeys(target))
+
+  return (torrent) => {
+    if (ownTag && parseTorrentTags(torrent.tags ?? "").includes(ownTag)) return true
+
+    // Fast reject before the full resolve, and equivalent to it rather than an
+    // approximation of it. Once step 1 has failed, resolveTorrentTracker cannot
+    // return `target` from its tag branch. That branch fires only when a torrent
+    // tag equals target.qbtTag, which step 1 already tested (and tested more
+    // permissively, since it trims the configured tag first). So the only way
+    // target can still win is the announce branch, which requires the torrent's
+    // host to be one of the target's announce keys.
+    //
+    // Worth doing: resolveTorrentTracker walks every tracker for every torrent.
+    // Building the target's keys once and rejecting on them first means the full
+    // resolve runs only for the handful of torrents that really do announce to
+    // this tracker.
+    const host = trackerHostKey(torrent.tracker)
+    if (host === null || !targetHosts.has(host)) return false
+
+    return resolveTorrentTracker(torrent, allTrackers)?.tracker.id === target.id
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -77,40 +167,42 @@ export async function fetchFleetTorrents(key: Buffer, filter?: string): Promise<
 }
 
 /**
- * Fetch and merge torrents across all enabled clients for a single tracker's tag.
+ * Fetch and merge torrents belonging to a single tracker across all enabled clients.
  * Used by the per-tracker torrent page.
+ *
+ * A missing qbtTag is no longer an error. Membership is decided here rather than
+ * by a qBT-side tag filter, so a tracker with no tag (or with a tag no torrent
+ * actually carries) still resolves its torrents by announce URL (issue #152).
  */
 export async function fetchTrackerTorrents(
   trackerId: number,
   key: Buffer,
   filter?: string
 ): Promise<{ result: MergedResult } | { error: string; status: number }> {
-  const [tracker] = await db
-    .select({ qbtTag: trackers.qbtTag })
-    .from(trackers)
-    .where(eq(trackers.id, trackerId))
-    .limit(1)
+  // Every tracker, not just the requested one: matching needs the full list to
+  // know when another tracker's tag has already claimed a torrent.
+  const [allTrackers, clients] = await Promise.all([
+    db.select(TRACKER_MATCH_COLUMNS).from(trackers),
+    db.select(FETCH_CLIENT_COLUMNS).from(downloadClients).where(eq(downloadClients.enabled, true)),
+  ])
 
-  if (!tracker) {
+  const target = allTrackers.find((t) => t.id === trackerId)
+  if (!target) {
     return { error: "Tracker not found", status: 404 }
   }
 
-  if (!tracker.qbtTag) {
-    return { error: "No qBittorrent tag configured for this tracker", status: 400 }
-  }
-
-  const clients = await db
-    .select(FETCH_CLIENT_COLUMNS)
-    .from(downloadClients)
-    .where(eq(downloadClients.enabled, true))
-
-  const tag = tracker.qbtTag.trim()
-  const result = await fetchAndMergeTorrents(clients, [tag], key, filter)
+  const result = await fetchAndMergeTorrents(
+    clients,
+    null,
+    key,
+    filter,
+    trackerTorrentMatcher(target, allTrackers)
+  )
   return { result }
 }
 
 // ---------------------------------------------------------------------------
-// Cached reads (no encryption key needed)
+// Cached reads (no live qBT requests)
 // ---------------------------------------------------------------------------
 
 export interface FleetAggregationResponse extends FleetAggregation {
@@ -123,8 +215,19 @@ export interface FleetAggregationResponse extends FleetAggregation {
  * Read cached torrent data across all clients, merge, and compute fleet aggregation.
  * Fast path: in-memory sync store. Fallback: Postgres JSONB (cold start only).
  * No live qBT HTTP requests.
+ *
+ * `tagGroups` is optional: pass it to have the aggregation also count tag-group
+ * membership across the fleet (the dashboard's Tag Groups section). Callers that omit
+ * it get `tagGroupBreakdowns: []` and the aggregation skips the work entirely.
+ *
+ * `key` decrypts only each client's URL path, which the sync store key carries.
  */
-export async function fetchFleetAggregation(): Promise<FleetAggregationResponse> {
+export async function fetchFleetAggregation(
+  key: Buffer,
+  options?: { tagGroups?: TagGroup[] }
+): Promise<FleetAggregationResponse> {
+  const tagGroups = options?.tagGroups ?? []
+
   const clients = await db
     .select(CACHED_CLIENT_COLUMNS)
     .from(downloadClients)
@@ -132,7 +235,7 @@ export async function fetchFleetAggregation(): Promise<FleetAggregationResponse>
 
   if (clients.length === 0) {
     return {
-      ...computeFleetAggregation([], [], []),
+      ...computeFleetAggregation([], [], [], tagGroups),
       clientErrors: [],
       clientCount: 0,
       cachedAt: null,
@@ -144,35 +247,68 @@ export async function fetchFleetAggregation(): Promise<FleetAggregationResponse>
       qbtTag: trackers.qbtTag,
       name: trackers.name,
       color: trackers.color,
+      baseUrl: trackers.baseUrl,
+      registrySlug: trackers.registrySlug,
     })
     .from(trackers)
-    .where(isNotNull(trackers.qbtTag))
-  const trackerTagStrings = trackerTagRows.map((r) => r.qbtTag as string)
-  const trackerTagsWithMeta = trackerTagRows.map((r) => ({
-    tag: r.qbtTag as string,
-    name: r.name,
-    color: r.color ?? "#67a5d9",
-  }))
+
+  // Only real tags drive the qBittorrent-side tag filter.
+  const trackerTagStrings = trackerTagRows
+    .map((r) => r.qbtTag)
+    .filter((t): t is string => Boolean(t))
+
+  // Untagged trackers are still included, keyed by their stored host, so
+  // their torrents can be attributed without any tagging setup (issue #152).
+  const trackerTagsWithMeta = trackerTagRows
+    .map((r) => {
+      const tag = r.qbtTag ?? trackerHostKey(r.baseUrl)
+      if (!tag) return null
+      return {
+        tag,
+        name: r.name,
+        color: r.color ?? DEFAULT_TRACKER_COLOR,
+        baseUrl: r.baseUrl,
+        registrySlug: r.registrySlug,
+      }
+    })
+    .filter((t): t is NonNullable<typeof t> => t !== null)
 
   const crossSeedTags = aggregateCrossSeedTags(
     clients.map((c) => ({ crossSeedTags: c.crossSeedTags ?? [] }))
   )
   const allTags = [...new Set([...trackerTagStrings, ...crossSeedTags])]
   const tagSet = new Set(allTags.map((t) => t.toLowerCase()))
-  const tagPredicate = (t: TorrentRecord) => {
-    if (!t.tags) return false
-    return parseTorrentTags(t.tags).some((tag) => tagSet.has(tag))
-  }
+  // Announce hosts of every tracker we know about, so a torrent from a tracked
+  // site is kept even when it carries no recognised tag.
+  const knownAnnounceHosts = announceHostKeySet(trackerTagRows)
+  const tagPredicate = createTrackedTorrentPredicate(tagSet, knownAnnounceHosts)
 
   const clientTorrents: { clientName: string; torrents: (TorrentRecord | SlimTorrent)[] }[] = []
   const clientErrors: string[] = []
   let oldestCacheAt: Date | null = null
 
   for (const client of clients) {
-    const baseUrl = buildBaseUrl(client.host, client.port, client.useSsl)
+    // A path that will not decrypt leaves no store key, so this client reads
+    // the JSONB copy instead of failing the whole fleet. The failure is still
+    // reported, as the live path reports it.
+    let baseUrl: string | null = null
+    try {
+      const urlPath = decryptClientUrlPath(client, key)
+      baseUrl = buildBaseUrl(client.host, client.port, client.useSsl, urlPath)
+    } catch (err) {
+      const raw = errMsg(err)
+      clientErrors.push(`${client.name}: ${sanitizeNetworkError(raw)}`)
+      log.warn(
+        { clientId: client.id, error: raw },
+        "fleet aggregation: URL path did not decrypt, reading the cached torrents"
+      )
+    }
     let torrents: TorrentRecord[] | SlimTorrent[]
+    // A fresh store or an empty cached list is a client with no tracked
+    // torrents yet. Only a cache that is missing or won't parse is an error.
+    let cacheUnreadable = false
 
-    if (isStoreFresh(baseUrl, STORE_MAX_AGE_MS)) {
+    if (baseUrl !== null && isStoreFresh(baseUrl, STORE_MAX_AGE_MS)) {
       torrents = getFilteredTorrents(baseUrl, tagPredicate).map(slimTorrentForCache)
     } else {
       const [row] = await db
@@ -180,11 +316,15 @@ export async function fetchFleetAggregation(): Promise<FleetAggregationResponse>
         .from(downloadClients)
         .where(eq(downloadClients.id, client.id))
         .limit(1)
-      torrents = row ? parseCachedTorrents(row.cachedTorrents) : []
+      const raw = row?.cachedTorrents
+      torrents = row ? parseCachedTorrents(raw) : []
+      const emptyList = (Array.isArray(raw) && raw.length === 0) || raw === "[]"
+      cacheUnreadable = torrents.length === 0 && !emptyList
     }
 
     if (torrents.length === 0) {
-      if (client.cachedTorrentsAt) {
+      // A client whose path did not decrypt was reported above, once.
+      if (cacheUnreadable && client.cachedTorrentsAt && baseUrl !== null) {
         clientErrors.push(`${client.name}: cached data unavailable or corrupt`)
       }
       continue
@@ -201,7 +341,12 @@ export async function fetchFleetAggregation(): Promise<FleetAggregationResponse>
   const merged = mergeTorrentLists(clientTorrents.map((c) => c.torrents))
   const stamped = stampClientNames(clientTorrents, merged)
 
-  const aggregation = computeFleetAggregation(stamped, trackerTagsWithMeta, crossSeedTags)
+  const aggregation = computeFleetAggregation(
+    stamped,
+    trackerTagsWithMeta,
+    crossSeedTags,
+    tagGroups
+  )
 
   return {
     ...aggregation,
@@ -222,22 +367,18 @@ interface CachedTorrentResult {
 /**
  * Read cached torrent data for a single tracker from Postgres JSONB.
  * Used as fallback when live qBT connection fails.
+ *
+ * Like the live path, an untagged tracker is a valid request. Membership falls
+ * through to announce matching.
  */
 export async function fetchTrackerTorrentsCached(
   trackerId: number
 ): Promise<{ result: CachedTorrentResult } | { error: string; status: number }> {
-  const [tracker] = await db
-    .select({ qbtTag: trackers.qbtTag })
-    .from(trackers)
-    .where(eq(trackers.id, trackerId))
-    .limit(1)
+  const allTrackers = await db.select(TRACKER_MATCH_COLUMNS).from(trackers)
 
-  if (!tracker) {
+  const target = allTrackers.find((t) => t.id === trackerId)
+  if (!target) {
     return { error: "Tracker not found", status: 404 }
-  }
-
-  if (!tracker.qbtTag) {
-    return { error: "No qBittorrent tag configured", status: 400 }
   }
 
   const clients = await db
@@ -257,7 +398,10 @@ export async function fetchTrackerTorrentsCached(
     }
   }
 
-  const tag = tracker.qbtTag.trim().toLowerCase()
+  // Same matcher the live path uses, so the two can't drift apart again.
+  // Cached rows carry the derived announce host rather than the raw URL, which
+  // trackerHostKey treats identically (it is idempotent).
+  const matchesTracker = trackerTorrentMatcher(target, allTrackers)
   const clientTorrents: { clientName: string; torrents: SlimTorrent[] }[] = []
   const crossSeedClients: { crossSeedTags: string[] }[] = []
   let oldestCacheAt: Date | null = null
@@ -266,7 +410,7 @@ export async function fetchTrackerTorrentsCached(
     const all = parseCachedTorrents(client.cachedTorrents)
     if (all.length === 0) continue
 
-    const filtered = all.filter((t) => parseTorrentTags(t.tags).includes(tag))
+    const filtered = all.filter(matchesTracker)
     if (filtered.length > 0) {
       clientTorrents.push({ clientName: client.name, torrents: filtered })
     }
@@ -329,8 +473,8 @@ export async function testClientConnection(
     await adapter.testConnection()
     return { success: true }
   } catch (error) {
-    if (isDecryptionError(error)) {
-      return { error: "Session expired. Please log in again", status: 401 }
+    if (isUnreadableClientCredential(error)) {
+      return { error: CLIENT_CREDENTIALS_UNREADABLE_ERROR, status: 422 }
     }
     const raw = error instanceof Error ? error.message : ""
     return { error: sanitizeNetworkError(raw, "Connection test failed"), status: 422 }

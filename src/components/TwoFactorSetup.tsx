@@ -67,7 +67,7 @@ function TwoFactorSetup() {
           if (!cancelled) setStep("enabled")
         }
       } catch {
-        // Endpoint may not exist yet — default to idle
+        // Endpoint may not exist yet. Default to idle
       }
     }
     checkStatus()
@@ -103,7 +103,7 @@ function TwoFactorSetup() {
       setBackupCodes(data.backupCodes)
       setStep("qr-code")
     } catch {
-      setError("Network error — could not reach the server")
+      setError("Network error. Could not reach the server")
       setStep("idle")
     }
   }, [])
@@ -133,7 +133,7 @@ function TwoFactorSetup() {
         return
       }
     } catch {
-      setError("Network error — could not reach the server")
+      setError("Network error. Could not reach the server")
       setStep("qr-code")
       return
     }
@@ -174,7 +174,7 @@ function TwoFactorSetup() {
         return
       }
     } catch {
-      setError("Network error — could not reach the server")
+      setError("Network error. Could not reach the server")
       setStep("disable-prompt")
       return
     }
@@ -195,7 +195,7 @@ function TwoFactorSetup() {
         setTimeout(() => setCopied(false), 2000)
       })
       .catch(() => {
-        setError("Copy failed — select the text manually")
+        setError("Copy failed. Select the text manually")
       })
   }
 
@@ -208,7 +208,7 @@ function TwoFactorSetup() {
         setTimeout(() => setCopiedSecret(false), 2000)
       })
       .catch(() => {
-        setError("Copy failed — select the text manually")
+        setError("Copy failed. Select the text manually")
       })
   }
 
@@ -256,7 +256,7 @@ function TwoFactorSetup() {
 
       {/* ── State: Loading setup ───────────────────────────────── */}
       {step === "loading-setup" && (
-        <p className="text-sm font-mono text-tertiary">Generating secret...</p>
+        <p className="text-sm font-mono text-tertiary">Generating secret…</p>
       )}
 
       {/* ── State: QR Code + verify ────────────────────────────── */}
@@ -329,7 +329,7 @@ function TwoFactorSetup() {
               onClick={handleConfirm}
               disabled={step === "confirming" || totpCode.length !== 6}
             >
-              {step === "confirming" ? "Verifying..." : "Confirm"}
+              {step === "confirming" ? "Verifying…" : "Confirm"}
             </Button>
             <Button size="sm" variant="ghost" onClick={handleCancel} text="Cancel" />
           </div>
@@ -465,7 +465,7 @@ function TwoFactorSetup() {
               onClick={handleDisable}
               disabled={step === "disabling" || !disableCode.trim() || !disablePassword.trim()}
             >
-              {step === "disabling" ? "Disabling..." : "Confirm Disable"}
+              {step === "disabling" ? "Disabling…" : "Confirm Disable"}
             </Button>
             <Button size="sm" variant="ghost" onClick={handleCancelDisable} text="Cancel" />
           </div>

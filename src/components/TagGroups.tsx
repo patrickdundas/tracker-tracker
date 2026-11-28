@@ -13,9 +13,13 @@ import {
 } from "@dnd-kit/sortable"
 import { CSS } from "@dnd-kit/utilities"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { H2, H3, Paragraph } from "@typography"
+import { H2, H3 } from "@typography"
 import clsx from "clsx"
 import { type KeyboardEvent, useEffect, useRef, useState } from "react"
+import {
+  SettingsSectionHeading,
+  settingsHeadingId,
+} from "@/components/settings/SettingsSectionHeading"
 import {
   Button,
   Card,
@@ -23,7 +27,6 @@ import {
   CollapsibleCard,
   ConfirmRemove,
   FilterPill,
-  InfoTip,
   Input,
   Notice,
   Toggle,
@@ -112,7 +115,7 @@ function AddTagGroupForm({ onCreated, onCancel }: AddTagGroupFormProps) {
               setError(null)
             }}
             onKeyDown={handleKeyDown}
-            placeholder="i.e Cross-Seed, Tracker Upload"
+            placeholder="i.e Cross-Seed, Tracker Upload, etc."
             disabled={saving}
             error={error ?? undefined}
             autoFocus
@@ -198,9 +201,9 @@ function MemberRow({
             className="w-full font-mono text-sm text-primary bg-transparent focus:outline-none placeholder:text-muted disabled:opacity-40"
             value={tag}
             onChange={(e) => onTagChange(e.target.value)}
-            placeholder="qbt-tag"
+            placeholder="client-tag"
             disabled={disabled}
-            aria-label={isNew ? "New qBT Tag" : "qBT Tag"}
+            aria-label={isNew ? "New Client Tag" : "Client Tag"}
           />
         </div>
         <div className="w-px h-4 bg-border shrink-0" />
@@ -276,7 +279,7 @@ function TagGroupCard({ group, onUpdated }: TagGroupCardProps) {
   const [deleting, setDeleting] = useState(false)
   const [deleteError, setDeleteError] = useState<string | null>(null)
 
-  // Sync from parent when group prop changes (e.g. after save + refetch)
+  // Sync from parent when the group prop changes, as after save and refetch
   useEffect(() => {
     setName(group.name)
     setEmoji(group.emoji ?? "")
@@ -493,7 +496,7 @@ function TagGroupCard({ group, onUpdated }: TagGroupCardProps) {
       {/* Column headers */}
       <div className="flex items-center gap-3 px-3">
         <span className="shrink-0 text-sm leading-none w-4" aria-hidden="true" />
-        <H2 className="flex-1 uppercase tracking-wider">qBT Tag</H2>
+        <H2 className="flex-1 uppercase tracking-wider">Client Tag</H2>
         <div className="w-px h-3" />
         <H2 className="flex-1 uppercase tracking-wider">Display Label</H2>
         <span className="w-4" aria-hidden="true" />
@@ -617,29 +620,25 @@ function TagGroups() {
   }
 
   return (
-    <section aria-labelledby="tag-groups-heading">
-      <div className="flex items-center justify-between mb-2">
-        <H2 id="tag-groups-heading" className="flex items-center gap-2">
-          Tag Groups
-          <InfoTip
-            content="Create tag groups to visualize your qBittorrent tags as charts."
-            docs={DOCS.TAG_GROUPS}
-          />
-        </H2>
-        {!showAddForm && (
-          <Button
-            size="sm"
-            variant="secondary"
-            onClick={() => setShowAddForm(true)}
-            text="+ New Group"
-          />
-        )}
-      </div>
-
-      <Paragraph className="mb-6">
-        Bundle qBittorrent tags into named groups for breakdown charts on each tracker&apos;s
-        Torrents tab.
-      </Paragraph>
+    <section aria-labelledby={settingsHeadingId("tag-groups")}>
+      <SettingsSectionHeading
+        id="tag-groups"
+        title="Tag Groups"
+        tooltip="Create tag groups to visualize your client tags as charts."
+        docs={DOCS.TAG_GROUPS}
+        description="Bundle client tags into named groups for breakdown charts on each tracker's Torrents tab."
+        action={
+          !showAddForm && (
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => setShowAddForm(true)}
+              text="+ New Group"
+            />
+          )
+        }
+        className="mb-6"
+      />
 
       {showAddForm && (
         <AddTagGroupForm onCreated={handleCreated} onCancel={() => setShowAddForm(false)} />

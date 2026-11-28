@@ -40,7 +40,10 @@ function getFlushQueue(): FlushEntry[] {
   return g.__uptimeFlushQueue
 }
 
-/** Floor a Date to the nearest 5-minute boundary. */
+/**
+ * Floor a Date to the nearest 5-minute boundary.
+ * @internal
+ */
 export function floorToFiveMin(date: Date): Date {
   const ms = date.getTime()
   return new Date(ms - (ms % BUCKET_MS))
@@ -53,7 +56,7 @@ export function recordHeartbeat(clientId: number, success: boolean): void {
 
   const existing = acc.get(clientId)
   if (existing && existing.ts === ts) {
-    // Same bucket — increment
+    // Same bucket: increment
     if (success) existing.ok++
     else existing.fail++
   } else {

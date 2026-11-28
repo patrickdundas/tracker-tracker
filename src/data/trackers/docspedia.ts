@@ -55,5 +55,5 @@ export const docspedia: TrackerRegistryEntry = {
   // ── Flags ───────────────────────────────────────────────────────────
   draft: false,
   supportsTransitPapers: false,
-  profileUrlPattern: "/userdetails.php?id={userId}",
+  profileUrlPattern: "/userdetails.php?id={id}",
 }

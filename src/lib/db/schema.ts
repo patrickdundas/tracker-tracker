@@ -3,7 +3,8 @@
 // Tables: appSettings, trackers, trackerSnapshots, trackerRoles, downloadClients,
 // tagGroups, tagGroupMembers, clientSnapshots, backupHistory, dismissedAlerts,
 // draftQuicklinks (column on appSettings), notificationTargets, notificationDeliveryState,
-// trackerDailyCheckpoints, torrentDailyCheckpoints, dbSizeHistory
+// trackerDailyCheckpoints, torrentDailyCheckpoints, dbSizeHistory, appLiveness,
+// appCoverageGaps, trackerOutages, prowlarrInstances, prowlarrIndexers
 
 import {
   bigint,
@@ -37,6 +38,15 @@ export const appSettings = pgTable("app_settings", {
   failedLoginAttempts: integer("failed_login_attempts").default(0).notNull(),
   lockedUntil: timestamp("locked_until"),
   snapshotRetentionDays: integer("snapshot_retention_days"),
+  /**
+   * When the user was asked to choose a retention policy. NULL means never asked.
+   *
+   * A separate column is required because `snapshotRetentionDays` cannot carry
+   * this: NULL there means "keep forever", which is a legitimate choice as well
+   * as the never-configured default. Without this marker the two are
+   * indistinguishable and the prompt would either never fire or fire forever.
+   */
+  retentionPromptedAt: timestamp("retention_prompted_at"),
   trackerPollIntervalMinutes: integer("tracker_poll_interval_minutes").default(60).notNull(),
   proxyEnabled: boolean("proxy_enabled").default(false).notNull(),
   proxyType: varchar("proxy_type", { length: 10 }).default("socks5").notNull(),
@@ -56,10 +66,24 @@ export const appSettings = pgTable("app_settings", {
   backupStoragePath: varchar("backup_storage_path", { length: 500 }),
   draftQuicklinks: text("draft_quicklinks"),
   dashboardSettings: text("dashboard_settings"),
-  encryptedPtpimgApiKey: text("encrypted_ptpimg_api_key"),
   encryptedOeimgApiKey: text("encrypted_oeimg_api_key"),
   encryptedImgbbApiKey: text("encrypted_imgbb_api_key"),
   encryptedSchedulerKey: text("encrypted_scheduler_key"),
+  /**
+   * Opt-in gate for the per-tracker credential vault (`trackers.encrypted_credentials`).
+   *
+   * DEFAULT FALSE, deliberately. The vault stores passkeys and NickServ passwords,
+   * so it is a feature the user turns on knowingly rather than one that quietly
+   * exists on every install.
+   *
+   * This flag gates the routes, not the data. Turning it off makes
+   * GET/PUT/reveal under /api/trackers/[id]/credentials return 403; it does not
+   * delete, clear or orphan an existing vault. The column keeps being re-keyed by
+   * change-password, keeps riding along in backups, and becomes readable again
+   * the moment the toggle goes back on. A gate that destroyed data on toggle-off
+   * would make an accidental click unrecoverable.
+   */
+  credentialVaultEnabled: boolean("credential_vault_enabled").default(false).notNull(),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 })
 
@@ -69,7 +93,38 @@ export const trackers = pgTable("trackers", {
   baseUrl: text("base_url").notNull(),
   apiPath: varchar("api_path", { length: 255 }).default("/api/user").notNull(),
   platformType: varchar("platform_type", { length: 50 }).default("unit3d").notNull(),
+  // Which registry entry this row is. NULL for a pre-registry custom site, which
+  // is paused rather than polled, since only the registry gives an address. Set
+  // from the preset when the tracker is added, and backfilled once at startup for
+  // older rows.
+  registrySlug: varchar("registry_slug", { length: 100 }),
   encryptedApiToken: text("encrypted_api_token").notNull(),
+  /**
+   * The tracker credential vault: base64(iv[12] + authTag[16] + AES-256-GCM(json))
+   * of a TrackerCredentialVault, sealed under the master key.
+   *
+   * INVARIANT: NULL or ciphertext. Nothing else.
+   * NULL means "no vault" and is the only empty state. Never write "", never
+   * write a marker string like "LOCKDOWN_REVOKED". A truthy non-ciphertext value
+   * passes `if (row.encryptedCredentials)` and is handed to decrypt(). TEXT and
+   * not jsonb because the value is an opaque blob with nothing queryable in it.
+   * recover.cjs's isPlaintextSentinel() already treats null as "leave alone".
+   *
+   * Every lifecycle site that must handle this column.
+   * An encrypted column not registered in all five is silently orphaned by the
+   * next password change. If you add a column here, add it in all of them:
+   *   1. src/app/api/auth/change-password/route.ts. Decrypt with the old key and
+   *      re-encrypt with the new one inside the existing transaction.
+   *   2. scripts/recover.cjs. Listed in MASTER_KEY_TABLES under `trackers`.
+   *   3. src/app/api/settings/backup/restore/route.ts. The backupCiphertexts()
+   *      probe and the tracker insert (`reencryptField(...) || null`, because
+   *      that helper returns "" on failure and "" would break the invariant).
+   *   4. src/lib/nuke.ts. Scrubbed to NULL.
+   *   5. src/app/api/settings/lockdown/route.ts. Revoked to NULL, not a marker.
+   * src/lib/backup.ts needs no change: its tracker export is a bare
+   * `db.select().from(trackers)`, so the column rides along automatically.
+   */
+  encryptedCredentials: text("encrypted_credentials"),
   isActive: boolean("is_active").default(true).notNull(),
   lastPolledAt: timestamp("last_polled_at"),
   lastError: text("last_error"),
@@ -82,6 +137,10 @@ export const trackers = pgTable("trackers", {
   remoteUserId: integer("remote_user_id"),
   platformMeta: text("platform_meta"),
   mouseholeUrl: text("mousehole_url"),
+  // Mousehole's MOUSEHOLE_AUTH_TOKEN, sealed under the master key. Same
+  // invariant and the same five lifecycle sites as encryptedCredentials above,
+  // so NULL or ciphertext, never "" or a marker.
+  encryptedMouseholeToken: text("encrypted_mousehole_token"),
   avatarData: text("avatar_data"),
   avatarMimeType: varchar("avatar_mime_type", { length: 50 }),
   avatarCachedAt: timestamp("avatar_cached_at"),
@@ -94,6 +153,13 @@ export const trackers = pgTable("trackers", {
   joinedAt: date("joined_at"),
   lastAccessAt: date("last_access_at"),
   profileUrl: text("profile_url"),
+  // A pinned Prowlarr indexer. With either id NULL the tracker matches by
+  // hostname, unless prowlarrOptOut is set. See prowlarr/matching.ts.
+  prowlarrInstanceId: integer("prowlarr_instance_id").references(() => prowlarrInstances.id, {
+    onDelete: "set null",
+  }),
+  prowlarrIndexerId: integer("prowlarr_indexer_id"),
+  prowlarrOptOut: boolean("prowlarr_opt_out").default(false).notNull(),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 })
@@ -150,8 +216,18 @@ export const downloadClients = pgTable("download_clients", {
   host: varchar("host", { length: 255 }).notNull(),
   port: integer("port").default(8080).notNull(),
   useSsl: boolean("use_ssl").default(false).notNull(),
+  // Which credential the client authenticates with: "password" (username +
+  // password, the default and the only option before qBittorrent 5.2.0) or
+  // "apikey". Each mode reads its own column and the other is blanked on a
+  // mode switch, so a stored password can never be replayed as a Bearer token.
+  authMethod: varchar("auth_method", { length: 20 }).default("password").notNull(),
   encryptedUsername: text("encrypted_username").notNull(),
   encryptedPassword: text("encrypted_password").notNull(),
+  // Encrypted qBittorrent WebUI API key. Empty string when authMethod is "password".
+  encryptedApiKey: text("encrypted_api_key").default("").notNull(),
+  // Encrypted URL path prefix. Empty string when there is none. The path can
+  // carry a proxy key, so it is handled like the other credentials.
+  encryptedUrlPath: text("encrypted_url_path").default("").notNull(),
   pollIntervalSeconds: integer("poll_interval_seconds").default(300).notNull(),
   isDefault: boolean("is_default").default(false).notNull(),
   crossSeedTags: text("cross_seed_tags").array().default([]).notNull(),
@@ -260,13 +336,11 @@ export const dismissedAlerts = pgTable(
 //   email    → { host: string, port: number, username: string, password: string, from: string, to: string }
 //
 // scope stores a PostgreSQL integer array of tracker IDs this target applies to.
-// null means "all trackers". Using integer[] lets the application read it as
-// number[] without a JSON.parse step and keeps backups trivially serializable.
+// null means "all trackers".
 //
 // thresholds stores a typed JSONB object for event-specific numeric limits:
 //   { ratioDropDelta?: number, bufferMilestoneBytes?: number }
-// null means "use application defaults for all thresholds". Adding a new
-// threshold type requires no schema migration — only application code changes.
+// null means "use application defaults for all thresholds".
 
 export const notificationTargets = pgTable("notification_targets", {
   id: serial("id").primaryKey(),
@@ -276,8 +350,8 @@ export const notificationTargets = pgTable("notification_targets", {
   type: varchar("type", { length: 30 }).notNull(), // "discord" | "gotify" | "telegram" | "slack" | "email"
   enabled: boolean("enabled").default(true).notNull(),
 
-  // Credentials — AES-256-GCM, format: base64(iv + authTag + ciphertext)
-  // Shape of the decrypted JSON object is determined by `type` — see comment above.
+  // Credentials. AES-256-GCM, format: base64(iv + authTag + ciphertext)
+  // Shape of the decrypted JSON object is determined by `type`. See comment above.
   encryptedConfig: text("encrypted_config").notNull(),
 
   // Event subscriptions
@@ -296,7 +370,7 @@ export const notificationTargets = pgTable("notification_targets", {
   notifyActiveHnrs: boolean("notify_active_hnrs").default(false).notNull(),
   notifyDownloadDisabled: boolean("notify_download_disabled").default(false).notNull(),
 
-  // Event thresholds — nullable JSONB; null means use application defaults.
+  // Event thresholds. Nullable JSONB; null means use application defaults.
   // Shape: { ratioDropDelta?: number, bufferMilestoneBytes?: number }
   // Extend this object for future threshold types without a schema migration.
   thresholds: jsonb("thresholds"),
@@ -304,12 +378,13 @@ export const notificationTargets = pgTable("notification_targets", {
   // Privacy
   includeTrackerName: boolean("include_tracker_name").default(true).notNull(),
 
-  // Scope — null = all trackers; integer array = specific tracker IDs.
-  // Not a foreign key; referential integrity enforced at application layer.
-  // Stale IDs (deleted trackers) are harmlessly ignored at dispatch time.
+  // Scope. null = all trackers; integer array = specific tracker IDs.
+  // Not a foreign key, so a deleted tracker's id stays in the array. That is
+  // harmless, since ids are never reused and dispatch skips trackers outside the
+  // scope. Restore maps the ids to the restored trackers.
   scope: integer("scope").array(),
 
-  // Last delivery state — transient runtime data, excluded from backups.
+  // Last delivery state. Transient runtime data, excluded from backups.
   // Intentionally not a delivery log; overwritten on each attempt.
   lastDeliveryStatus: varchar("last_delivery_status", { length: 20 }), // "delivered" | "failed" | "rate_limited"
   lastDeliveryAt: timestamp("last_delivery_at"),
@@ -324,18 +399,11 @@ export const notificationTargets = pgTable("notification_targets", {
 // Per-target / per-tracker / per-event cooldown tracking.
 // Each row answers: "when did target T last fire event E for tracker X?"
 //
-// This lives in its own table rather than as columns on notificationTargets
-// because a single target can watch N trackers, each firing M event types
-// independently. Collapsing this into notificationTargets would require one
-// timestamp column per event type per tracker, which is unbounded.
-//
 // Writes use INSERT ... ON CONFLICT DO UPDATE (upsert) keyed on the unique
 // constraint (target_id, tracker_id, event_type).
 //
 // snoozedUntil: application-controlled "do not re-alert until" timestamp.
-// Set by the dispatcher after firing; checked before dispatching. Lets you
-// implement per-event cooldown windows (e.g. "don't re-alert on ratio drop
-// for this tracker for 6 hours") without additional schema columns.
+// Set by the dispatcher after firing; checked before dispatching.
 
 export const notificationDeliveryState = pgTable(
   "notification_delivery_state",
@@ -345,13 +413,12 @@ export const notificationDeliveryState = pgTable(
     targetId: integer("target_id").notNull(),
 
     // null = global event not tied to a specific tracker (reserved for future use).
-    // All currently planned events are per-tracker, so this will almost always
-    // be non-null. Stored as integer rather than FK to avoid cascade complexity
-    // when trackers are deleted — stale rows are inert and cheap to prune.
+    // Not a foreign key, so a deleted tracker's rows stay behind. Nothing prunes
+    // them and nothing needs to, since ids are never reused and the rows are never
+    // read again.
     trackerId: integer("tracker_id"),
 
     // Discriminator: "ratio_drop" | "hit_and_run" | "tracker_down" | "buffer_milestone"
-    // varchar(50) gives room for future event type names without truncation risk.
     eventType: varchar("event_type", { length: 50 }).notNull(),
 
     lastNotifiedAt: timestamp("last_notified_at").notNull(),
@@ -367,30 +434,21 @@ export const notificationDeliveryState = pgTable(
       foreignColumns: [notificationTargets.id],
     }).onDelete("cascade"),
     // Primary lookup key for every cooldown check: "has target T already fired
-    // event E for tracker X recently?" — must be unique to enable upsert.
+    // event E for tracker X recently?" Must be unique to enable upsert.
     uniqueIndex("uq_delivery_state_target_tracker_event").on(
       table.targetId,
       table.trackerId,
       table.eventType
     ),
-    // Batch cooldown fetch: "find all snooze state for tracker X in one query"
-    // — dispatch.ts fetches all rows for a trackerId then checks in-memory via Map.
+    // Batch cooldown fetch: "find all snooze state for tracker X in one query".
+    // dispatch.ts fetches all rows for a trackerId then checks in-memory via Map.
     index("idx_delivery_state_tracker_id").on(table.trackerId),
   ]
 )
 
-// ─── Today At A Glance — daily checkpoint tables ──────────────────────────────
-//
-// These tables store end-of-day snapshots used by the "Today At A Glance"
-// feature to compute daily deltas (e.g. how much was uploaded/downloaded today).
-//
-// trackerDailyCheckpoints: one row per tracker per calendar day, capturing the
-// final metric values recorded that day. snapshotCount reflects how many raw
-// snapshots were taken during the day, giving confidence in the reading quality.
-//
-// torrentDailyCheckpoints: one row per (client, torrent hash, calendar day),
-// recording the starting uploaded/downloaded values for the day. Delta is
-// computed at query time as (current − start).
+// Daily checkpoints for Today At A Glance. A tracker row holds the day's final
+// values and how many snapshots fed them; a torrent row holds the day's starting
+// values, and the delta is computed at query time.
 
 export const trackerDailyCheckpoints = pgTable(
   "tracker_daily_checkpoints",
@@ -445,7 +503,124 @@ export const dbSizeHistory = pgTable(
   (table) => [uniqueIndex("uq_db_size_recorded_at").on(table.recordedAt)]
 )
 
-// ── Named type exports ──────────────────────────────────────────────
+export const appLiveness = pgTable("app_liveness", {
+  id: serial("id").primaryKey(),
+  firstSeenAt: timestamp("first_seen_at").defaultNow().notNull(),
+  lastSeenAt: timestamp("last_seen_at").defaultNow().notNull(),
+  stoppedAt: timestamp("stopped_at"),
+})
+
+/**
+ * Windows during which the app was not collecting data
+ *
+ * Only works on fully closed intervals.
+ */
+export const appCoverageGaps = pgTable(
+  "app_coverage_gaps",
+  {
+    id: serial("id").primaryKey(),
+    startedAt: timestamp("started_at").notNull(),
+    endedAt: timestamp("ended_at").notNull(),
+    reason: varchar("reason", { length: 20 }).notNull(),
+  },
+  (table) => [
+    index("idx_app_coverage_gaps_started").on(table.startedAt),
+    // Serves the retention prune, which keys on endedAt so a gap straddling the
+    // cutoff outlives it. See pruneCoverageGaps in app-liveness.ts.
+    index("idx_app_coverage_gaps_ended").on(table.endedAt),
+  ]
+)
+
+/**
+ * trackerOutages
+ *
+ * Windows during which a specific tracker could not be polled, so a flat or
+ * empty stretch of that tracker's chart has a recorded explanation instead of
+ * reading as real zeroes.
+ */
+export const trackerOutages = pgTable(
+  "tracker_outages",
+  {
+    id: serial("id").primaryKey(),
+    trackerId: integer("tracker_id")
+      .references(() => trackers.id, { onDelete: "cascade" })
+      .notNull(),
+    startedAt: timestamp("started_at").notNull(),
+    endedAt: timestamp("ended_at").notNull(),
+    reason: varchar("reason", { length: 20 }).notNull(),
+  },
+  (table) => [
+    index("idx_tracker_outages_tracker_started").on(table.trackerId, table.startedAt),
+    // Serves the retention prune, which keys on endedAt so an outage straddling
+    // the cutoff outlives it. See pruneTrackerOutages in tracker-outages.ts.
+    index("idx_tracker_outages_ended").on(table.endedAt),
+  ]
+)
+
+/**
+ * prowlarrInstances
+ *
+ * Prowlarr servers whose indexer status is shown on matching trackers. Only
+ * read requests are made, and never to the trackers themselves.
+ */
+export const prowlarrInstances = pgTable("prowlarr_instances", {
+  id: serial("id").primaryKey(),
+  name: varchar("name", { length: 100 }).notNull(),
+  url: text("url").notNull(),
+  // Prowlarr's API key, sealed under the master key. Same NULL-or-ciphertext
+  // invariant and the same five lifecycle sites as trackers.encryptedCredentials.
+  encryptedApiKey: text("encrypted_api_key"),
+  enabled: boolean("enabled").default(true).notNull(),
+  // Runtime state below, excluded from backups.
+  lastPolledAt: timestamp("last_polled_at"),
+  // When the indexer list was last read. It is read far less often than the status.
+  indexersReadAt: timestamp("indexers_read_at"),
+  // When the per-indexer 24 hour stats were last read. They are read hourly.
+  statsReadAt: timestamp("stats_read_at"),
+  // When the 24 hour stats were last tried, so a failed read waits an hour.
+  statsAttemptedAt: timestamp("stats_attempted_at"),
+  // When the 7 day stats were last read, together with the indexer list.
+  stats7dReadAt: timestamp("stats_7d_read_at"),
+  lastError: text("last_error"),
+  errorSince: timestamp("error_since"),
+  version: varchar("version", { length: 50 }),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  updatedAt: timestamp("updated_at").defaultNow().notNull(),
+})
+
+/**
+ * prowlarrIndexers
+ *
+ * The indexers of a Prowlarr instance and their latest status. A cache rather
+ * than history, so it is not backed up.
+ */
+export const prowlarrIndexers = pgTable(
+  "prowlarr_indexers",
+  {
+    id: serial("id").primaryKey(),
+    instanceId: integer("instance_id")
+      .references(() => prowlarrInstances.id, { onDelete: "cascade" })
+      .notNull(),
+    // Prowlarr's own indexer id, stable for the life of the indexer.
+    indexerId: integer("indexer_id").notNull(),
+    name: varchar("name", { length: 255 }).notNull(),
+    enabled: boolean("enabled").default(true).notNull(),
+    // Lowercased hostnames without "www.", from baseUrl, indexerUrls and legacyUrls.
+    hosts: text("hosts").array().default([]).notNull(),
+    // Set only while Prowlarr reports the indexer as backed off after failures.
+    disabledTill: timestamp("disabled_till"),
+    mostRecentFailure: timestamp("most_recent_failure"),
+    initialFailure: timestamp("initial_failure"),
+    // Prowlarr's counters over the last 24 hours and 7 days, as ProwlarrIndexerStats.
+    stats24h: jsonb("stats_24h"),
+    stats7d: jsonb("stats_7d"),
+    // The last status read that covered this indexer.
+    checkedAt: timestamp("checked_at").notNull(),
+  },
+  (table) => [uniqueIndex("uq_prowlarr_indexer").on(table.instanceId, table.indexerId)]
+)
+
+// ── type exports ──────────────────────────────────────────────
 export type AppSettingsRow = typeof appSettings.$inferSelect
 export type TrackerRow = typeof trackers.$inferSelect
 export type TrackerSnapshotRow = typeof trackerSnapshots.$inferSelect
@@ -462,3 +637,8 @@ export type NotificationDeliveryStateRow = typeof notificationDeliveryState.$inf
 export type TrackerDailyCheckpointRow = typeof trackerDailyCheckpoints.$inferSelect
 export type TorrentDailyCheckpointRow = typeof torrentDailyCheckpoints.$inferSelect
 export type DbSizeHistoryRow = typeof dbSizeHistory.$inferSelect
+export type AppLivenessRow = typeof appLiveness.$inferSelect
+export type AppCoverageGapRow = typeof appCoverageGaps.$inferSelect
+export type TrackerOutageRow = typeof trackerOutages.$inferSelect
+export type ProwlarrInstanceRow = typeof prowlarrInstances.$inferSelect
+export type ProwlarrIndexerRow = typeof prowlarrIndexers.$inferSelect

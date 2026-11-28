@@ -8,7 +8,7 @@ export const zenith: TrackerRegistryEntry = {
   name: "Zenith",
   abbreviation: "ZN",
   url: "https://znth.cx",
-  description: "Private general tracker with a clean UNIT3D interface.",
+  description: "Private general tracker running UNIT3D.",
 
   // ── Platform & API ──────────────────────────────────────────────────
   platform: "unit3d",
@@ -21,7 +21,7 @@ export const zenith: TrackerRegistryEntry = {
 
   // ── Visual ──────────────────────────────────────────────────────────
   color: "#7c3aed",
-  logo: "",
+  logo: "/tracker-logos/zenith_logo.png",
 
   // ── External Links ──────────────────────────────────────────────────
   trackerHubSlug: "",
@@ -41,8 +41,8 @@ export const zenith: TrackerRegistryEntry = {
   },
 
   // ── Status ──────────────────────────────────────────────────────────
-  warning: false,
-  warningNote: "",
+  warning: true,
+  warningNote: "Unverified. Not tested against a live account.",
 
   // ── Flags ───────────────────────────────────────────────────────────
   draft: false,

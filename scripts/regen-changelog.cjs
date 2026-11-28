@@ -1,6 +1,6 @@
 // scripts/regen-changelog.cjs
 // Regenerates CHANGELOG.md using the conventionalcommits preset,
-// then post-processes to match .versionrc.json preferences.
+// then post-processes to match .versionrc.cjs preferences.
 
 const { execFileSync } = require("node:child_process")
 const { readFileSync, writeFileSync } = require("node:fs")
@@ -12,14 +12,14 @@ const changelog = join(root, "CHANGELOG.md")
 // 1. Generate with the conventionalcommits preset
 execFileSync(
   "pnpm",
-  ["conventional-changelog", "-p", "conventionalcommits", "-i", "CHANGELOG.md", "-s", "-r", "0"],
+  ["conventional-changelog", "-p", "conventionalcommits", "-i", "CHANGELOG.md", "-r", "0"],
   {
     cwd: root,
     stdio: "inherit",
   }
 )
 
-// 2. Post-process to match .versionrc.json preferences
+// 2. Post-process to match .versionrc.cjs preferences
 let content = readFileSync(changelog, "utf-8")
 
 // Add header

@@ -11,13 +11,16 @@ import {
   decodeKey,
   parseTrackerId,
   type RouteContext,
+  refuseIfOutboundDisabled,
   validateHttpUrl,
 } from "@/lib/api-helpers"
 import { db } from "@/lib/db"
 import { appSettings, trackers } from "@/lib/db/schema"
 import { AVATAR_FETCH_MAX_BYTES } from "@/lib/limits"
 import { log } from "@/lib/logger"
+import { fetchFollowingSafeRedirects, isOutboundDisabled } from "@/lib/network"
 import { buildProxyAgentFromSettings, proxyFetch } from "@/lib/tunnel"
+import { withDefaultUserAgent } from "@/lib/user-agent"
 
 const STALE_MS = 7 * 24 * 60 * 60 * 1000
 
@@ -97,10 +100,11 @@ export async function GET(_request: Request, props: RouteContext) {
     return NextResponse.json({ error: "Invalid avatar URL" }, { status: 400 })
   }
 
-  // Serve from DB cache if fresh
+  // Serve from DB cache if fresh. With outbound requests off a stale copy is
+  // served too, since nothing can refresh it.
   if (tracker.avatarData && tracker.avatarCachedAt) {
     const age = Date.now() - tracker.avatarCachedAt.getTime()
-    if (age < STALE_MS) {
+    if (age < STALE_MS || isOutboundDisabled()) {
       const data = Buffer.from(tracker.avatarData, "base64")
       return new NextResponse(new Uint8Array(data), {
         headers: {
@@ -111,35 +115,38 @@ export async function GET(_request: Request, props: RouteContext) {
     }
   }
 
+  const refusal = refuseIfOutboundDisabled()
+  if (refusal) return refusal
+
   // Fetch from tracker
   try {
     let imageBuffer: Buffer
     let mimeType = "image/png"
 
-    if (tracker.useProxy) {
-      const [settings] = await db
-        .select({
-          proxyEnabled: appSettings.proxyEnabled,
-          proxyType: appSettings.proxyType,
-          proxyHost: appSettings.proxyHost,
-          proxyPort: appSettings.proxyPort,
-          proxyUsername: appSettings.proxyUsername,
-          encryptedProxyPassword: appSettings.encryptedProxyPassword,
-        })
-        .from(appSettings)
-        .limit(1)
+    const [settings] = tracker.useProxy
+      ? await db
+          .select({
+            proxyEnabled: appSettings.proxyEnabled,
+            proxyType: appSettings.proxyType,
+            proxyHost: appSettings.proxyHost,
+            proxyPort: appSettings.proxyPort,
+            proxyUsername: appSettings.proxyUsername,
+            encryptedProxyPassword: appSettings.encryptedProxyPassword,
+          })
+          .from(appSettings)
+          .limit(1)
+      : []
+    // Undefined while the proxy is off, when a row set to use it fetches directly.
+    const agent = settings ? buildProxyAgentFromSettings(settings, decodeKey(auth)) : undefined
 
-      const key = decodeKey(auth)
-      const agent = settings ? buildProxyAgentFromSettings(settings, key) : undefined
-
-      if (!agent) {
-        return NextResponse.json({ error: "Proxy required but not configured" }, { status: 503 })
-      }
-
+    if (agent) {
+      // The direct path below gets a User-Agent from fetch() itself; through
+      // the tunnel node sends none, and a tracker behind a WAF that requires
+      // one answers 400 rather than serving the avatar.
       const result = await proxyFetch(url, agent, {
         timeoutMs: 10000,
         maxBytes: AVATAR_FETCH_MAX_BYTES,
-        headers: { Accept: "image/*" },
+        headers: withDefaultUserAgent({ Accept: "image/*" }),
       })
 
       if (!result.ok) {
@@ -150,7 +157,11 @@ export async function GET(_request: Request, props: RouteContext) {
       // proxyFetch doesn't expose content-type; sniff from magic bytes
       mimeType = sniffImageMime(imageBuffer)
     } else {
-      const response = await fetch(url, { signal: AbortSignal.timeout(10000) })
+      // The URL comes from the tracker's own API response, so a redirect is
+      // attacker-chosen: follow the chain by hand and re-check every hop
+      // against the same guard applied to `url` above. One shared signal keeps
+      // the 10s a budget for the whole chain.
+      const response = await fetchFollowingSafeRedirects(url, AbortSignal.timeout(10000))
       if (!response.ok) {
         return NextResponse.json({ error: "Avatar not found" }, { status: 404 })
       }
@@ -188,7 +199,7 @@ export async function GET(_request: Request, props: RouteContext) {
     if (tracker.avatarData) {
       log.warn(
         { route: "GET /api/trackers/[id]/avatar", trackerId },
-        "avatar fetch failed — serving stale cache"
+        "avatar fetch failed: serving stale cache"
       )
       const data = Buffer.from(tracker.avatarData, "base64")
       return new NextResponse(new Uint8Array(data), {
@@ -200,7 +211,7 @@ export async function GET(_request: Request, props: RouteContext) {
     }
     log.error(
       { route: "GET /api/trackers/[id]/avatar", trackerId },
-      "avatar fetch failed — no cache available"
+      "avatar fetch failed: no cache available"
     )
     return NextResponse.json({ error: "Failed to fetch avatar" }, { status: 502 })
   }

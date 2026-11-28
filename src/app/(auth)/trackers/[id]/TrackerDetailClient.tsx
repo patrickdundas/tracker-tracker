@@ -7,6 +7,8 @@ import { type CSSProperties, useCallback, useEffect, useMemo, useState } from "r
 import { CHART_THEME } from "@/components/charts/lib/theme"
 import { RankProgress } from "@/components/dashboard/RankProgress"
 import { TorrentsTab } from "@/components/dashboard/TorrentsTab"
+import { TrackerCredentialsSheet } from "@/components/TrackerCredentialsSheet"
+import { TrackerDefunctBanner } from "@/components/TrackerDefunctBanner"
 import { TrackerSettingsSheet } from "@/components/TrackerSettingsSheet"
 import { AnalyticsTab } from "@/components/tracker-detail/AnalyticsTab"
 import type { DebugData } from "@/components/tracker-detail/DebugResponseDialog"
@@ -15,10 +17,11 @@ import { resolveSlots } from "@/components/tracker-detail/resolve-slots"
 import { TrackerDetailHeader } from "@/components/tracker-detail/TrackerDetailHeader"
 import { TrackerInfoTab } from "@/components/tracker-detail/TrackerInfoTab"
 import { TrackerStatusBanner } from "@/components/tracker-detail/TrackerStatusBanner"
-import { findRegistryEntry } from "@/data/tracker-registry"
+import { registryBonusName, registryEntryFor } from "@/data/tracker-registry"
 import { useTrackerTorrents } from "@/hooks/useTrackerTorrents"
 import { hexToRgba } from "@/lib/color-utils"
-import { computeDelta } from "@/lib/data-transforms"
+import { computeDelta, ratioTrend24h } from "@/lib/data-transforms"
+import { PAUSE_RESET } from "@/lib/tracker-status"
 import type {
   DayRange,
   GazellePlatformMeta,
@@ -43,6 +46,8 @@ interface TrackerDetailClientProps {
   trackerId: number
   initialTracker: TrackerSummary
   initialAllTimeSnapshots: Snapshot[]
+  /** The last two days unbucketed, for the 24-hour figures */
+  initialRecentSnapshots: Snapshot[]
   initialTagGroups: TagGroup[]
   initialQbitmanageConfig: { enabled: boolean; tags: QbitmanageTagConfig } | null
   initialTab?: string | null
@@ -52,6 +57,7 @@ export function TrackerDetailClient({
   trackerId,
   initialTracker,
   initialAllTimeSnapshots,
+  initialRecentSnapshots,
   initialTagGroups,
   initialQbitmanageConfig,
   initialTab: initialTabProp,
@@ -65,23 +71,26 @@ export function TrackerDetailClient({
 
   const [tracker, setTracker] = useState<TrackerSummary>(initialTracker)
   const [allTimeSnapshots, setAllTimeSnapshots] = useState<Snapshot[]>(initialAllTimeSnapshots)
+  const [recentSnapshots, setRecentSnapshots] = useState<Snapshot[]>(initialRecentSnapshots)
   const tagGroups = initialTagGroups
   const qbitmanageConfig = initialQbitmanageConfig
   const [days, setDays] = useState<DayRange>(30)
   const [polling, setPolling] = useState(false)
   const [pollError, setPollError] = useState<string | null>(null)
   const [showSettings, setShowSettings] = useState(false)
+  const [showCredentials, setShowCredentials] = useState(false)
   const [activeTab, setActiveTab] = useState<Tab>(initialTab)
   const [showDebugDialog, setShowDebugDialog] = useState(false)
   const [debugData, setDebugData] = useState<DebugData | null>(null)
   const [debugLoading, setDebugLoading] = useState(false)
   const [debugError, setDebugError] = useState<string | null>(null)
   const [pauseLoading, setPauseLoading] = useState(false)
+  const [settingsSaves, setSettingsSaves] = useState(0)
 
   const torrentData = useTrackerTorrents({
     trackerId,
     qbtTag: tracker.qbtTag,
-    rules: findRegistryEntry(tracker.baseUrl)?.rules,
+    rules: registryEntryFor(tracker)?.rules,
     tagGroups,
     trackerSeedingCount: tracker.latestStats?.seedingCount,
     qbitmanageConfig,
@@ -109,6 +118,17 @@ export function TrackerDetailClient({
     }
   }, [scrollbarColor])
 
+  // `updated` is a PATCH or link response already written through the shared
+  // ["trackers"] cache, so this needs no follow-up GET. An archived tracker
+  // leaves the active list, and the page goes home with it.
+  function handleTrackerUpdated(updated: TrackerSummary) {
+    if (!updated.isActive) {
+      router.push("/")
+      return
+    }
+    setTracker(updated)
+  }
+
   async function handleResume() {
     setPollError(null)
     try {
@@ -133,9 +153,7 @@ export function TrackerDetailClient({
     setTracker((prev) => ({
       ...prev,
       userPausedAt: wasPaused ? null : new Date().toISOString(),
-      ...(wasPaused
-        ? { pausedAt: null, consecutiveFailures: 0, lastError: null, lastErrorAt: null }
-        : {}),
+      ...(wasPaused ? PAUSE_RESET : {}),
     }))
 
     try {
@@ -148,7 +166,7 @@ export function TrackerDetailClient({
       setTracker(await res.json())
     } catch {
       setTracker((prev) => ({ ...prev, userPausedAt: originalUserPausedAt }))
-      setPollError("Failed to toggle pause — please try again")
+      setPollError("Failed to toggle pause. Please try again")
     } finally {
       setPauseLoading(false)
     }
@@ -163,12 +181,14 @@ export function TrackerDetailClient({
         const body = await res.json().catch(() => ({ error: "Poll failed" }))
         setPollError((body as { error?: string }).error ?? "Poll failed")
       } else {
-        const [trackerRes, allTimeRes] = await Promise.all([
+        const [trackerRes, allTimeRes, recentRes] = await Promise.all([
           fetch(`/api/trackers/${id}`),
           fetch(`/api/trackers/${id}/snapshots?days=0`),
+          fetch(`/api/trackers/${id}/snapshots?days=2`),
         ])
         if (trackerRes.ok) setTracker(await trackerRes.json())
         if (allTimeRes.ok) setAllTimeSnapshots(await allTimeRes.json())
+        if (recentRes.ok) setRecentSnapshots(await recentRes.json())
       }
     } catch {
       setPollError("Network error during poll")
@@ -210,7 +230,10 @@ export function TrackerDetailClient({
 
   const latestSnapshot = snapshots.length > 0 ? snapshots[snapshots.length - 1] : null
   const stats = tracker?.latestStats ?? null
-  const delta = useMemo(() => computeDelta(snapshots), [snapshots])
+  // The all-time series is bucketed by hour past two days stored and by day past 90,
+  // so the 24-hour figures read the raw last two days
+  const delta = useMemo(() => computeDelta(recentSnapshots), [recentSnapshots])
+  const ratioTrend = useMemo(() => ratioTrend24h(recentSnapshots), [recentSnapshots])
 
   const tc = tracker?.color || CHART_THEME.accent
   const trackerStyle = useMemo(
@@ -222,8 +245,8 @@ export function TrackerDetailClient({
       }) as CSSProperties,
     [tc]
   )
-  const baseUrl = tracker?.baseUrl
-  const registryEntry = useMemo(() => (baseUrl ? findRegistryEntry(baseUrl) : undefined), [baseUrl])
+  const registrySlug = tracker?.registrySlug ?? null
+  const registryEntry = useMemo(() => registryEntryFor({ registrySlug }), [registrySlug])
 
   const { statCardSlots, badgeSlots, progressSlots } = useMemo(() => {
     if (!tracker) return { statCardSlots: [], badgeSlots: [], progressSlots: [] }
@@ -258,11 +281,13 @@ export function TrackerDetailClient({
         polling={polling}
         onPollNow={handlePollNow}
         onOpenSettings={() => setShowSettings(true)}
+        onOpenCredentials={() => setShowCredentials(true)}
         onDebugPoll={handleDebugPoll}
         debugLoading={debugLoading}
         badgeSlots={badgeSlots}
         onTogglePause={handleTogglePause}
         pauseLoading={pauseLoading}
+        settingsSaves={settingsSaves}
       />
 
       {/* Rank Progression */}
@@ -274,12 +299,24 @@ export function TrackerDetailClient({
         joinedAt={tracker.joinedAt}
       />
 
+      {/* Shutdown notice. Ranks above the pause/error banners because a defunct
+          tracker's poll failures are a symptom of the shutdown, not a separate
+          problem to troubleshoot. */}
+      <TrackerDefunctBanner
+        registryEntry={registryEntry}
+        tracker={tracker}
+        onArchived={handleTrackerUpdated}
+      />
+
       {/* Error / pause banners */}
       <TrackerStatusBanner
         tracker={tracker}
         pollError={pollError}
         onDismissPollError={() => setPollError(null)}
         onResume={handleResume}
+        onArchived={handleTrackerUpdated}
+        onLinked={handleTrackerUpdated}
+        onDeleted={() => router.push("/")}
       />
 
       {/* Tabs */}
@@ -314,7 +351,8 @@ export function TrackerDetailClient({
           days={days}
           onDaysChange={setDays}
           delta={delta}
-          minimumRatio={registryEntry?.rules?.minimumRatio}
+          ratioTrend={ratioTrend}
+          bonusName={registryBonusName(registryEntry)}
           statCardSlots={statCardSlots}
           progressSlots={progressSlots}
         />
@@ -334,20 +372,28 @@ export function TrackerDetailClient({
         />
       )}
 
+      {/* Keyed on the tracker id so one tracker's draft vault does not carry
+          into another's sheet. */}
+      <TrackerCredentialsSheet
+        key={`credentials-${tracker.id}`}
+        open={showCredentials}
+        trackerId={tracker.id}
+        trackerName={tracker.name}
+        trackerRegistrySlug={tracker.registrySlug}
+        onClose={() => setShowCredentials(false)}
+      />
+
       <TrackerSettingsSheet
+        // Remount per tracker: the sheet holds one credential slot for every
+        // platform, so without this a paste typed for one tracker would still
+        // be in the textarea when the next tracker's sheet opens.
         key={tracker.id}
         open={showSettings}
         tracker={tracker}
         onClose={() => setShowSettings(false)}
-        onUpdated={async () => {
-          const res = await fetch(`/api/trackers/${id}`)
-          if (!res.ok) return
-          const updated = await res.json()
-          if (!updated.isActive) {
-            router.push("/")
-            return
-          }
-          setTracker(updated)
+        onUpdated={(updated) => {
+          handleTrackerUpdated(updated)
+          if (updated.isActive) setSettingsSaves((n) => n + 1)
         }}
       />
 

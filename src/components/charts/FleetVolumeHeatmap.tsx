@@ -130,7 +130,8 @@ function buildFleetVolumeHeatmapOption(
         },
         emphasis: {
           itemStyle: {
-            borderColor: color,
+            shadowBlur: 10,
+            shadowColor: hexToRgba(color, 0.4),
           },
         },
       },

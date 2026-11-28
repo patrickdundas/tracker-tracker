@@ -3,7 +3,7 @@ import { type NextRequest, NextResponse } from "next/server"
 import { shouldSecureCookies } from "@/lib/cookie-security"
 
 const PUBLIC_EXACT = ["/login", "/setup", "/api/health"]
-const PUBLIC_PREFIX = ["/api/auth/", "/api/verify-report", "/_next/", "/img/", "/favicon"]
+const PUBLIC_PREFIX = ["/api/auth/", "/_next/", "/img/", "/favicon"]
 const SESSION_COOKIE = "tt_session"
 const MAX_AGE_COOKIE = "tt_max_age"
 const MAX_COOKIE_AGE = 60 * 60 * 24 * 30 // 30-day hard cap
@@ -54,6 +54,8 @@ export function proxy(request: NextRequest) {
 
 export const config = {
   matcher: [
-    "/((?!_next/static|_next/image|favicon.png|tracker-logos|trackerHub_logo|trackerTracker_logo).*)",
+    // Restore is left out because the proxy buffers a request body only up to 10 MB and
+    // would cut a backup short. The route authenticates before it reads the body.
+    "/((?!_next/static|_next/image|favicon.png|tracker-logos|trackerHub_logo|trackerTracker_logo|api/settings/backup/restore$).*)",
   ],
 }

@@ -1,7 +1,6 @@
 // src/hooks/__tests__/useDashboardData.test.tsx
 //
 // Tests for useDashboardData TanStack Query integration:
-// - Polling interval is 60_000ms (not 60)
 // - Loading state with/without initialTrackers
 // - snapshotMap built correctly from useQueries
 // - dayRange change triggers snapshot refetch with correct query param
@@ -19,7 +18,6 @@ vi.mock("@/lib/dashboard", () => ({
   computeSystemAlerts: vi.fn().mockReturnValue([]),
   fetchDismissedKeys: vi.fn().mockResolvedValue(new Set()),
   postDismissAlert: vi.fn(),
-  deleteAllDismissed: vi.fn(),
 }))
 
 // Mock update check hook
@@ -38,7 +36,10 @@ const mockTracker: TrackerSummary = {
   id: 1,
   name: "Test Tracker",
   baseUrl: "https://example.com",
+  registrySlug: null,
   platformType: "unit3d",
+  linked: true,
+  duplicateOf: null,
   isActive: true,
   lastPolledAt: null,
   lastError: null,
@@ -49,6 +50,7 @@ const mockTracker: TrackerSummary = {
   color: "#00d4ff",
   qbtTag: null,
   mouseholeUrl: null,
+  hasMouseholeToken: false,
   hideUnreadBadges: false,
   useProxy: false,
   countCrossSeedUnsatisfied: false,
@@ -67,6 +69,7 @@ const mockSnapshot: Snapshot = {
   uploadedBytes: "1000",
   downloadedBytes: "500",
   ratio: 2.0,
+  ratioIsInfinite: false,
   bufferBytes: "500",
   seedingCount: 10,
   leechingCount: 0,
@@ -211,7 +214,6 @@ describe("useDashboardData", () => {
       expect(result.current.snapshotMap.size).toBe(1)
     })
 
-    // Change day range
     act(() => {
       result.current.setDayRange(7)
     })
@@ -222,6 +224,36 @@ describe("useDashboardData", () => {
         expect.any(Object)
       )
     })
+  })
+
+  // "All" (DayRange 0) must send days=0 explicitly. The route parses the param with
+  // parseIntClamped(raw, 0, MAX, 30), so an omitted param takes the 30 default and
+  // "All" silently requests 30 days.
+  it("sends days=0 explicitly when dayRange is 0 (All)", async () => {
+    const { result } = renderHook(() => useDashboardData({ initialTrackers: [mockTracker] }), {
+      wrapper: createWrapper(),
+    })
+
+    await waitFor(() => {
+      expect(result.current.snapshotMap.size).toBe(1)
+    })
+
+    act(() => {
+      result.current.setDayRange(0)
+    })
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/trackers/snapshots/fleet?days=0",
+        expect.any(Object)
+      )
+    })
+
+    const fleetUrls = (fetchMock.mock.calls as unknown[][])
+      .map((args) => String(args[0]))
+      .filter((u) => u.startsWith("/api/trackers/snapshots/fleet"))
+    // The bare, param-less URL is the bug: it resolves to 30 days server-side.
+    expect(fleetUrls).not.toContain("/api/trackers/snapshots/fleet")
   })
 
   it("exposes refresh function that triggers tracker refetch", async () => {
@@ -281,5 +313,22 @@ describe("useDashboardData", () => {
     })
 
     expect(result.current.alerts).toHaveLength(0)
+  })
+})
+describe("retention banner state", () => {
+  it("passes the shared query's answer to computeSystemAlerts", async () => {
+    const { computeSystemAlerts } = await import("@/lib/dashboard")
+    fetchMock.mockImplementation((url: string) => {
+      if (String(url).includes("/api/settings/retention-prompt")) {
+        return Promise.resolve({ ok: true, json: async () => ({ prompted: true }) })
+      }
+      return Promise.resolve({ ok: true, json: async () => [] })
+    })
+    renderHook(() => useDashboardData(), { wrapper: createWrapper() })
+    await waitFor(() =>
+      expect(vi.mocked(computeSystemAlerts)).toHaveBeenCalledWith(
+        expect.objectContaining({ retentionAnswered: true })
+      )
+    )
   })
 })

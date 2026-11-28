@@ -119,18 +119,18 @@ describe("ProgressBar color prop", () => {
 })
 
 // ---------------------------------------------------------------------------
-// glow / drop-shadow filter (removed — flat design has no glow)
+// glow / drop-shadow filter
 // ---------------------------------------------------------------------------
 
 describe("ProgressBar glow", () => {
-  it("does not apply a drop-shadow filter when percent > 0", () => {
-    const { getByRole } = render(<ProgressBar percent={50} color="#67a5d9" />)
+  it("applies drop-shadow filter when percent > 0", () => {
+    const { getByRole } = render(<ProgressBar percent={50} color="#00d4ff" />)
     const bar = getByRole("progressbar")
-    expect(bar.style.filter).toBe("")
+    expect(bar.style.filter).toContain("drop-shadow")
   })
 
   it("does not apply filter when percent is 0 (fill invisible)", () => {
-    const { getByRole } = render(<ProgressBar percent={0} color="#67a5d9" />)
+    const { getByRole } = render(<ProgressBar percent={0} color="#00d4ff" />)
     const bar = getByRole("progressbar")
     expect(bar.style.filter).toBe("")
   })
@@ -143,27 +143,27 @@ describe("ProgressBar glow", () => {
 describe("ProgressBar showLabel prop", () => {
   it("does not render label by default", () => {
     const { queryByText } = render(<ProgressBar percent={50} />)
-    expect(queryByText("50%")).toBeNull()
+    expect(queryByText("50.0%")).toBeNull()
   })
 
   it("does not render label on lg size when percent <= 10", () => {
     const { queryByText } = render(<ProgressBar percent={10} size="lg" showLabel />)
-    expect(queryByText("10%")).toBeNull()
+    expect(queryByText("10.0%")).toBeNull()
   })
 
   it("renders label text on lg size when percent > 10 and showLabel is true", () => {
     const { getByText } = render(<ProgressBar percent={50} size="lg" showLabel />)
-    expect(getByText("50%")).toBeDefined()
+    expect(getByText("50.0%")).toBeDefined()
   })
 
   it("does not render label on md size even when showLabel is true", () => {
     const { queryByText } = render(<ProgressBar percent={50} size="md" showLabel />)
-    expect(queryByText("50%")).toBeNull()
+    expect(queryByText("50.0%")).toBeNull()
   })
 
-  it("rounds the percent label to the nearest integer", () => {
-    const { getByText } = render(<ProgressBar percent={50.7} size="lg" showLabel />)
-    expect(getByText("51%")).toBeDefined()
+  it("rounds the percent label to one decimal", () => {
+    const { getByText } = render(<ProgressBar percent={50.66} size="lg" showLabel />)
+    expect(getByText("50.7%")).toBeDefined()
   })
 })
 

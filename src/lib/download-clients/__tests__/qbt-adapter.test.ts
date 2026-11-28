@@ -2,11 +2,16 @@
 
 import { describe, expect, it, vi } from "vitest"
 
-vi.mock("@/lib/download-clients/qbt/transport", () => ({
+vi.mock("@/lib/download-clients/transport", () => ({
   buildBaseUrl: vi.fn(
-    (host: string, port: number, ssl: boolean) => `${ssl ? "https" : "http"}://${host}:${port}`
+    (host: string, port: number, ssl: boolean, urlPath: string) =>
+      `${ssl ? "https" : "http"}://${host}:${port}${urlPath}`
   ),
-  login: vi.fn().mockResolvedValue("test-sid"),
+  clearAuthBlocks: vi.fn(),
+}))
+
+vi.mock("@/lib/download-clients/qbt/transport", () => ({
+  login: vi.fn().mockResolvedValue({ name: "SID", value: "test-sid" }),
   getTorrents: vi.fn().mockResolvedValue([
     {
       hash: "abc",
@@ -56,6 +61,7 @@ vi.mock("@/lib/download-clients/qbt/transport", () => ({
       dl_info_speed: 200,
     },
   }),
+  dropSessions: vi.fn(),
   invalidateSession: vi.fn(),
   withSessionRetry: vi.fn(
     async (
@@ -64,12 +70,15 @@ vi.mock("@/lib/download-clients/qbt/transport", () => ({
       _s: boolean,
       _u: string,
       _pw: string,
-      op: (baseUrl: string, sid: string) => unknown
-    ) => op("http://localhost:8080", "test-sid")
+      _urlPath: string,
+      _credentialKey: string,
+      op: (baseUrl: string, sid: { name: string; value: string }) => unknown
+    ) => op("http://localhost:8080", { name: "SID", value: "test-sid" })
   ),
 }))
 
 import {
+  dropSessions,
   getTorrents,
   getTransferInfo,
   invalidateSession,
@@ -77,10 +86,17 @@ import {
   syncMaindata,
   withSessionRetry,
 } from "@/lib/download-clients/qbt/transport"
+import { clearAuthBlocks } from "@/lib/download-clients/transport"
 import { QbtClientAdapter } from "../adapters/qbt"
 
 describe("QbtClientAdapter", () => {
-  const adapter = new QbtClientAdapter("localhost", 8080, false, "admin", "pass")
+  const adapter = new QbtClientAdapter("localhost", 8080, false, {
+    authMethod: "password",
+    username: "admin",
+    password: "pass",
+    urlPath: "",
+    credentialKey: "password:enc-admin:enc-pass",
+  })
 
   it("has type 'qbittorrent'", () => {
     expect(adapter.type).toBe("qbittorrent")
@@ -116,7 +132,7 @@ describe("QbtClientAdapter", () => {
     expect(torrents[0].hash).toBe("abc")
     expect(torrents[0].name).toBe("Test")
 
-    // Verify raw snake_case fields are NOT present on the result
+    // Verify raw snake_case fields are not present on the result
     expect(torrents[0]).not.toHaveProperty("upspeed")
     expect(torrents[0]).not.toHaveProperty("dlspeed")
     expect(torrents[0]).not.toHaveProperty("num_seeds")
@@ -140,10 +156,24 @@ describe("QbtClientAdapter", () => {
     await adapter.getTorrents({ tag: "aither", filter: "active" })
     expect(getTorrents).toHaveBeenCalledWith(
       expect.any(String),
-      expect.any(String),
+      { mode: "session", sid: { name: "SID", value: "test-sid" } },
       "aither",
-      "active"
+      "active",
+      undefined
     )
+  })
+
+  it("hands the caller's signal to the session wrapper so the login shares the deadline", async () => {
+    vi.mocked(withSessionRetry).mockClear()
+    const controller = new AbortController()
+    await adapter.getTorrents({ tag: "aither", signal: controller.signal })
+    expect(vi.mocked(withSessionRetry).mock.calls[0]?.[8]).toBe(controller.signal)
+  })
+
+  it("keys the session wrapper on the saved credential", async () => {
+    vi.mocked(withSessionRetry).mockClear()
+    await adapter.getTorrents({ tag: "aither" })
+    expect(vi.mocked(withSessionRetry).mock.calls[0]?.[6]).toBe("password:enc-admin:enc-pass")
   })
 
   it("returns normalized TransferStats from getTransferInfo", async () => {
@@ -158,7 +188,11 @@ describe("QbtClientAdapter", () => {
 
   it("returns normalized DeltaSyncResponse from getDeltaSync", async () => {
     const data = await adapter.getDeltaSync?.(0)
-    expect(syncMaindata).toHaveBeenCalledWith(expect.any(String), expect.any(String), 0)
+    expect(syncMaindata).toHaveBeenCalledWith(
+      expect.any(String),
+      { mode: "session", sid: { name: "SID", value: "test-sid" } },
+      0
+    )
 
     // Top-level fields pass through
     expect(data?.rid).toBe(1)
@@ -181,32 +215,54 @@ describe("QbtClientAdapter", () => {
     expect(data?.serverState?.downloadSpeed).toBe(200)
   })
 
-  it("testConnection invalidates session, logs in fresh, and calls getTransferInfo", async () => {
+  // invalidateSession would also reset the torrent store, which sends the fleet
+  // to the cache until the next poll, so a test drops the session only.
+  it("testConnection drops the session, keeps the store, logs in fresh, and calls getTransferInfo", async () => {
+    vi.mocked(dropSessions).mockClear()
     vi.mocked(invalidateSession).mockClear()
     vi.mocked(login).mockClear()
     vi.mocked(getTransferInfo).mockClear()
 
     await adapter.testConnection()
 
-    expect(invalidateSession).toHaveBeenCalledWith("http://localhost:8080")
-    expect(login).toHaveBeenCalledWith("localhost", 8080, false, "admin", "pass")
-    expect(getTransferInfo).toHaveBeenCalled()
-  })
-
-  it("dispose invalidates the session", () => {
-    vi.mocked(invalidateSession).mockClear()
-    adapter.dispose()
-    expect(invalidateSession).toHaveBeenCalledWith("http://localhost:8080")
-  })
-
-  it("does not leak plaintext credentials in error messages from getTorrents", async () => {
-    const sensitiveAdapter = new QbtClientAdapter(
+    expect(dropSessions).toHaveBeenCalledWith("http://localhost:8080")
+    expect(invalidateSession).not.toHaveBeenCalled()
+    expect(login).toHaveBeenCalledWith(
       "localhost",
       8080,
       false,
-      "secret-user",
-      "secret-pass"
+      "admin",
+      "pass",
+      "",
+      "password:enc-admin:enc-pass"
     )
+    expect(getTransferInfo).toHaveBeenCalled()
+  })
+
+  it("testConnection clears the auth block so an explicit retry reaches the network", async () => {
+    vi.mocked(clearAuthBlocks).mockClear()
+
+    await adapter.testConnection()
+
+    expect(clearAuthBlocks).toHaveBeenCalledWith("http://localhost:8080")
+  })
+
+  it("dispose drops the session and the auth blocks", () => {
+    vi.mocked(invalidateSession).mockClear()
+    vi.mocked(clearAuthBlocks).mockClear()
+    adapter.dispose()
+    expect(invalidateSession).toHaveBeenCalledWith("http://localhost:8080")
+    expect(clearAuthBlocks).toHaveBeenCalledWith("http://localhost:8080")
+  })
+
+  it("does not leak plaintext credentials in error messages from getTorrents", async () => {
+    const sensitiveAdapter = new QbtClientAdapter("localhost", 8080, false, {
+      authMethod: "password",
+      username: "secret-user",
+      password: "secret-pass",
+      urlPath: "",
+      credentialKey: "password:enc-secret-user:enc-secret-pass",
+    })
     vi.mocked(withSessionRetry).mockRejectedValueOnce(new Error("Auth failed"))
 
     try {
@@ -219,13 +275,13 @@ describe("QbtClientAdapter", () => {
   })
 
   it("does not leak plaintext credentials in error messages from testConnection", async () => {
-    const sensitiveAdapter = new QbtClientAdapter(
-      "localhost",
-      8080,
-      false,
-      "secret-user",
-      "secret-pass"
-    )
+    const sensitiveAdapter = new QbtClientAdapter("localhost", 8080, false, {
+      authMethod: "password",
+      username: "secret-user",
+      password: "secret-pass",
+      urlPath: "",
+      credentialKey: "password:enc-secret-user:enc-secret-pass",
+    })
     vi.mocked(login).mockRejectedValueOnce(new Error("HTTP 403 Forbidden"))
 
     try {
@@ -234,6 +290,144 @@ describe("QbtClientAdapter", () => {
     } catch (err) {
       expect((err as Error).message).not.toContain("secret-user")
       expect((err as Error).message).not.toContain("secret-pass")
+    }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// URL path
+//
+// The path travels inside the credentials. Dropped on the way to the login or
+// the session wrapper, it sends that request to the bare host instead.
+// ---------------------------------------------------------------------------
+
+describe("QbtClientAdapter behind a URL path", () => {
+  const adapter = new QbtClientAdapter("localhost", 8080, false, {
+    authMethod: "password",
+    username: "admin",
+    password: "pass",
+    urlPath: "/proxy/qui-client-key",
+    credentialKey: "password:enc-admin:enc-pass",
+  })
+
+  it("builds its baseUrl with the path", () => {
+    expect(adapter.baseUrl).toBe("http://localhost:8080/proxy/qui-client-key")
+  })
+
+  it("hands the path to the session wrapper", async () => {
+    vi.mocked(withSessionRetry).mockClear()
+    await adapter.getTorrents({ tag: "aither" })
+    expect(vi.mocked(withSessionRetry).mock.calls[0]?.[5]).toBe("/proxy/qui-client-key")
+  })
+
+  it("testConnection logs in under the path and drops the session it keys", async () => {
+    vi.mocked(dropSessions).mockClear()
+    vi.mocked(login).mockClear()
+
+    await adapter.testConnection()
+
+    expect(dropSessions).toHaveBeenCalledWith("http://localhost:8080/proxy/qui-client-key")
+    expect(login).toHaveBeenCalledWith(
+      "localhost",
+      8080,
+      false,
+      "admin",
+      "pass",
+      "/proxy/qui-client-key",
+      "password:enc-admin:enc-pass"
+    )
+  })
+})
+
+// ---------------------------------------------------------------------------
+// API-key mode
+//
+// A Bearer key is stateless: there is no login to perform, no SID to cache,
+// and nothing to refresh on expiry. If withSessionRetry or login is ever
+// called for a key client, the adapter is doing work that cannot succeed.
+// ---------------------------------------------------------------------------
+
+describe("QbtClientAdapter with API-key auth", () => {
+  const adapter = new QbtClientAdapter("localhost", 8080, false, {
+    authMethod: "apikey",
+    apiKey: "qbt_examplekey",
+    urlPath: "",
+    credentialKey: "apikey:enc-qbt_examplekey",
+  })
+
+  it("passes the key to the transport without logging in or retrying a session", async () => {
+    vi.mocked(withSessionRetry).mockClear()
+    vi.mocked(login).mockClear()
+    vi.mocked(getTorrents).mockClear()
+
+    await adapter.getTorrents({ tag: "aither" })
+
+    expect(withSessionRetry).not.toHaveBeenCalled()
+    expect(login).not.toHaveBeenCalled()
+    expect(getTorrents).toHaveBeenCalledWith(
+      "http://localhost:8080",
+      { mode: "apikey", key: "qbt_examplekey", credentialKey: "apikey:enc-qbt_examplekey" },
+      "aither",
+      undefined,
+      undefined
+    )
+  })
+
+  it("routes getTransferInfo and getDeltaSync through the key as well", async () => {
+    vi.mocked(withSessionRetry).mockClear()
+    vi.mocked(getTransferInfo).mockClear()
+    vi.mocked(syncMaindata).mockClear()
+
+    await adapter.getTransferInfo()
+    await adapter.getDeltaSync?.(7)
+
+    expect(withSessionRetry).not.toHaveBeenCalled()
+    expect(getTransferInfo).toHaveBeenCalledWith("http://localhost:8080", {
+      mode: "apikey",
+      key: "qbt_examplekey",
+      credentialKey: "apikey:enc-qbt_examplekey",
+    })
+    expect(syncMaindata).toHaveBeenCalledWith(
+      "http://localhost:8080",
+      { mode: "apikey", key: "qbt_examplekey", credentialKey: "apikey:enc-qbt_examplekey" },
+      7
+    )
+  })
+
+  it("testConnection probes the API directly instead of logging in", async () => {
+    vi.mocked(login).mockClear()
+    vi.mocked(getTransferInfo).mockClear()
+    vi.mocked(clearAuthBlocks).mockClear()
+
+    await adapter.testConnection()
+
+    expect(login).not.toHaveBeenCalled()
+    // Still clears the block: an explicit retry must reach the network, and a
+    // rejected key is blocked by qbtFetch just like a rejected password.
+    expect(clearAuthBlocks).toHaveBeenCalledWith("http://localhost:8080")
+    expect(getTransferInfo).toHaveBeenCalledWith("http://localhost:8080", {
+      mode: "apikey",
+      key: "qbt_examplekey",
+      credentialKey: "apikey:enc-qbt_examplekey",
+    })
+  })
+
+  it("dispose still resets the sync store for a key client", () => {
+    vi.mocked(invalidateSession).mockClear()
+    adapter.dispose()
+    // invalidateSession also calls resetStore, guarding it behind "password"
+    // would leave a key client's delta-sync store behind after an address change.
+    expect(invalidateSession).toHaveBeenCalledWith("http://localhost:8080")
+  })
+
+  it("does not leak the plaintext key in error messages", async () => {
+    vi.mocked(getTorrents).mockRejectedValueOnce(new Error("HTTP 403 Forbidden"))
+
+    try {
+      await adapter.getTorrents()
+      expect.unreachable("should have thrown")
+    } catch (err) {
+      expect((err as Error).message).not.toContain("qbt_examplekey")
     }
   })
 })

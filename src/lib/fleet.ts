@@ -5,7 +5,7 @@
 
 import { CHART_THEME } from "@/components/charts/lib/theme"
 
-/** Normalized torrent record shape returned by the API — shared by fleet charts and components */
+/** Normalized torrent record shape returned by the API, shared by fleet charts and components */
 export interface TorrentRaw {
   hash: string
   name: string
@@ -14,6 +14,7 @@ export interface TorrentRaw {
   category: string
   uploaded: number
   downloaded: number
+  /** -1 is INFINITE_TORRENT_RATIO (torrent-utils.ts). Read it with torrentRatioValue. */
   ratio: number
   size: number
   seedingTime: number
@@ -31,13 +32,27 @@ export interface TorrentRaw {
   availability: number
   progress: number
   clientName: string
+  /**
+   * Primary announce URL. Optional because older cached payloads and most
+   * test fixtures predate it; when present it lets a torrent be attributed to
+   * a tracker without a qBittorrent tag (issue #152).
+   */
+  tracker?: string
 }
 
 /** Tracker tag with display metadata */
 export interface TrackerTag {
+  /** Group key: the qBittorrent tag, or the tracker's host key when untagged. */
   tag: string
   name: string
   color: string
+  /** The stored URL. Torrents match on its host only when the row has no registry entry. */
+  baseUrl?: string
+  /**
+   * Registry entry whose url, `announceHosts` and `previousHosts` match torrents by announce
+   * host (issue #152).
+   */
+  registrySlug: string | null
 }
 
 /** Parse comma-separated qBT tag string into trimmed array */
@@ -87,7 +102,7 @@ export interface Bucket {
   color: string
 }
 
-/** Ratio bucket definitions — shared with TorrentsTab */
+/** Ratio bucket definitions. Shared with TorrentsTab */
 export const RATIO_BUCKETS: Bucket[] = [
   { label: "<0.5", max: 0.5, color: CHART_THEME.scale[0] },
   { label: "0.5-1", max: 1, color: CHART_THEME.scale[1] },
@@ -97,7 +112,7 @@ export const RATIO_BUCKETS: Bucket[] = [
   { label: "10+", max: Infinity, color: CHART_THEME.scale[5] },
 ]
 
-/** Seed time bucket definitions — shared with TorrentsTab */
+/** Seed time bucket definitions. Shared with TorrentsTab */
 export const SEED_TIME_BUCKETS: Bucket[] = [
   { label: "<1d", max: 86_400, color: CHART_THEME.scale[0] },
   { label: "1-7d", max: 604_800, color: CHART_THEME.scale[1] },
@@ -154,6 +169,7 @@ export function getSeedTimeBuckets(accentColor?: string): Bucket[] {
 export interface FleetStats {
   totalSeeding: number
   totalLeeching: number
+  totalInactive: number
   fleetUploadSpeed: number
   fleetDownloadSpeed: number
   totalLibrarySize: number
@@ -161,18 +177,14 @@ export interface FleetStats {
   staleCount: number
 }
 
-export const SEEDING_STATES = new Set([
-  "uploading",
-  "stalledUP",
-  "forcedUP",
-  "queuedUP",
-  "pausedUP",
-])
+// Running states only. Queued, paused (qBT 4.x), stopped (5.x), checking, error
+// and any state qBT adds later fall in neither set and count as inactive.
+export const SEEDING_STATES = new Set(["uploading", "stalledUP", "forcedUP"])
 export const LEECHING_STATES = new Set([
   "downloading",
   "stalledDL",
   "forcedDL",
-  "queuedDL",
   "metaDL",
+  "forcedMetaDL",
 ])
 export const STALE_THRESHOLD_MS = 30 * 24 * 60 * 60 * 1000

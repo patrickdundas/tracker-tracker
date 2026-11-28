@@ -2,7 +2,7 @@
 //
 // Exports: SLOT_DEFINITIONS, renderSlotElement, AnySlotDefinition
 // Slot IDs defined:
-//   stat-card: login-deadline, gold, snatched-nebulance, seedbonus, ggn-share-score-card,
+//   stat-card: login-deadline, api-key-expiry, gold, yen, snatched-nebulance, seedbonus, ggn-share-score-card,
 //              gazelle-tokens, perfect-flacs, snatched-gazelle, torrents-uploaded,
 //              requests-filled, groups-contributed, invited, gazelle-bounty, gazelle-comments,
 //              mam-wedges, mam-completed, mam-tracker-errors
@@ -16,6 +16,8 @@
 //   dc stat-card: dc-activity, dc-real-data
 //   dc badge: dc-download-ban, dc-upload-ban, dc-hnr-warned, dc-parked,
 //             dc-unconnectable, dc-seedbox-donor, dc-invites, dc-hearts
+//   c411 badge: c411-download-disabled
+//   hawke badge: hawke-download-disabled
 
 import type { ComponentType, ReactNode } from "react"
 import { createElement } from "react"
@@ -27,17 +29,18 @@ import {
   UploadArrowIcon,
   UserIcon,
 } from "@/components/ui/Icons"
-import { PulseDot } from "@/components/ui/PulseDot"
 import type {
   StatCardBasicProps,
-  StatCardRingProps,
+  StatCardDeadlineProps,
   StatCardRow,
   StatCardStackedProps,
 } from "@/components/ui/StatCard"
 import { StatCard } from "@/components/ui/StatCard"
-import { metaFor } from "@/lib/adapters/types"
+import { StatusDot } from "@/components/ui/StatusDot"
+import { registryBonusName } from "@/data/tracker-registry"
 import { formatBytesNum, formatCount, formatRatio } from "@/lib/formatters"
 import type { SlotCategory, SlotContext } from "@/types/slots"
+import { metaFor } from "@/types/tracker-stats"
 import type { GgnAchievementProgressProps } from "./platform/GgnAchievementProgress"
 import { GgnAchievementProgress } from "./platform/GgnAchievementProgress"
 import type { GgnBuffsDisplayProps } from "./platform/GgnBuffsDisplay"
@@ -46,6 +49,8 @@ import type { GgnShareScoreProgressProps } from "./platform/GgnShareScoreProgres
 import { GgnShareScoreProgress } from "./platform/GgnShareScoreProgress"
 import type { MamHealthOverviewProps } from "./platform/MamHealthOverview"
 import { MamHealthOverview } from "./platform/MamHealthOverview"
+import type { LoginDeadlineCardProps } from "./slots/LoginDeadlineCard"
+import { LoginDeadlineCard } from "./slots/LoginDeadlineCard"
 import type { SlotBadgeProps } from "./slots/SlotBadge"
 import { SlotBadge } from "./slots/SlotBadge"
 
@@ -62,7 +67,7 @@ interface SlotDefinition<P = Record<string, unknown>> {
   span?: 1 | 2
 }
 
-// Erased type used for the exported heterogeneous array — component and
+// Erased type used for the exported heterogeneous array: component and
 // resolve are widened so that typed SlotDefinition<T> values can be placed
 // in a single array without unsafe double-casts.
 export interface AnySlotDefinition {
@@ -77,7 +82,7 @@ export interface AnySlotDefinition {
 }
 
 // ---------------------------------------------------------------------------
-// Helper — creates a 16x16 icon element
+// Helper. Creates a 16x16 icon element
 // ---------------------------------------------------------------------------
 
 function icon16(
@@ -103,13 +108,45 @@ const goldSlot: SlotDefinition<StatCardStackedProps> = {
     const gold = Math.floor(ctx.latestSnapshot.seedbonus)
     return {
       type: "stacked" as const,
-      title: "Gold",
+      title: registryBonusName(ctx.registry) ?? "Gold",
       rows: [
         { label: "Balance", value: formatCount(gold) },
         {
           label: "Per Hour",
           value: ggMeta.hourlyGold != null ? `+${formatCount(Math.floor(ggMeta.hourlyGold))}` : "—",
           colorClass: ggMeta.hourlyGold ? "text-success" : undefined,
+        },
+      ],
+      accentColor: ctx.accentColor,
+    }
+  },
+}
+
+const yenSlot: SlotDefinition<StatCardStackedProps> = {
+  id: "yen",
+  category: "stat-card",
+  component: StatCard as ComponentType<StatCardStackedProps>,
+  priority: 10,
+  span: 2,
+  resolve(ctx) {
+    const abMeta = metaFor(ctx, "animebytes")
+    if (!abMeta) return null
+    if (ctx.latestSnapshot?.seedbonus == null) return null
+    const rate = (n: number | undefined) => (n != null ? `+¥${formatCount(Math.floor(n))}` : "—")
+    return {
+      type: "stacked" as const,
+      title: registryBonusName(ctx.registry) ?? "Yen",
+      rows: [
+        { label: "Balance", value: `¥${formatCount(Math.floor(ctx.latestSnapshot.seedbonus))}` },
+        {
+          label: "Per Hour",
+          value: rate(abMeta.yenPerHour),
+          colorClass: abMeta.yenPerHour ? "text-success" : undefined,
+        },
+        {
+          label: "Per Day",
+          value: rate(abMeta.yenPerDay),
+          colorClass: abMeta.yenPerDay ? "text-success" : undefined,
         },
       ],
       accentColor: ctx.accentColor,
@@ -141,11 +178,12 @@ const seedbonusSlot: SlotDefinition<StatCardBasicProps> = {
   priority: 10,
   resolve(ctx) {
     if (ctx.latestSnapshot?.seedbonus == null) return null
-    if (metaFor(ctx, "ggn") || metaFor(ctx, "gazelle") || metaFor(ctx, "nebulance")) return null
+    if (metaFor(ctx, "ggn") || metaFor(ctx, "animebytes")) return null
+    const bonusName = registryBonusName(ctx.registry)
     return {
-      label: "Seedbonus",
+      label: bonusName ?? "Seedbonus",
       value: formatCount(Math.floor(ctx.latestSnapshot.seedbonus)),
-      unit: "BON",
+      unit: bonusName ? undefined : "BON",
       accentColor: ctx.accentColor,
       icon: icon16(StarIcon),
     }
@@ -234,19 +272,30 @@ const snatchedGazelleSlot: SlotDefinition<StatCardBasicProps> = {
   },
 }
 
+/**
+ * Torrents uploaded, from whichever platform's meta carries the count. metaFor
+ * only answers for the tracker's own platform, so at most one branch is set.
+ */
+function uploadedTorrentCount(ctx: SlotContext): number | undefined {
+  return (
+    metaFor(ctx, "gazelle")?.community?.uploaded ??
+    metaFor(ctx, "animebytes")?.torrentsUploaded ??
+    metaFor(ctx, "retrotoon")?.uploadedTorrents
+  )
+}
+
 const torrentsUploadedSlot: SlotDefinition<StatCardBasicProps> = {
   id: "torrents-uploaded",
   category: "stat-card",
   component: StatCard as ComponentType<StatCardBasicProps>,
   priority: 24,
   resolve(ctx) {
-    const gazMeta = metaFor(ctx, "gazelle")
-    if (!gazMeta) return null
-    if (gazMeta.community?.uploaded == null) return null
-    if (gazMeta.community.uploaded <= 0) return null
+    const uploaded = uploadedTorrentCount(ctx)
+    if (uploaded == null) return null
+    if (uploaded <= 0) return null
     return {
       label: "Torrents Uploaded",
-      value: gazMeta.community.uploaded,
+      value: uploaded,
       accentColor: ctx.accentColor,
       icon: icon16(UploadArrowIcon),
     }
@@ -364,21 +413,23 @@ const gazelleCommentsSlot: SlotDefinition<StatCardStackedProps> = {
     return {
       type: "stacked" as const,
       title: "Comments",
+      // A build that omits one of these reports it as unknown, not as zero,
+      // so show the same dash the other slots use rather than inventing a 0.
       rows: [
-        { label: "Torrent", value: c.torrentComments },
-        { label: "Artist", value: c.artistComments },
-        { label: "Collage", value: c.collageComments },
-        { label: "Request", value: c.requestComments },
+        { label: "Torrent", value: c.torrentComments ?? "—" },
+        { label: "Artist", value: c.artistComments ?? "—" },
+        { label: "Collage", value: c.collageComments ?? "—" },
+        { label: "Request", value: c.requestComments ?? "—" },
       ],
       accentColor: ctx.accentColor,
     }
   },
 }
 
-const loginDeadlineSlot: SlotDefinition<StatCardRingProps> = {
+const loginDeadlineSlot: SlotDefinition<LoginDeadlineCardProps> = {
   id: "login-deadline",
   category: "stat-card",
-  component: StatCard as ComponentType<StatCardRingProps>,
+  component: LoginDeadlineCard,
   priority: 30,
   span: 2,
   resolve(ctx) {
@@ -390,6 +441,36 @@ const loginDeadlineSlot: SlotDefinition<StatCardRingProps> = {
       lastAccessAt: lastAccess,
       loginIntervalDays: loginDays,
       accentColor: ctx.accentColor,
+      // The user's configured tracker URL. Same destination the detail
+      // header and dashboard login timers already link to. Undefined when
+      // unset so the button is omitted instead of pointing nowhere.
+      loginUrl: ctx.tracker.baseUrl || undefined,
+    }
+  },
+}
+
+// The API key's own deadline, reported by LST's UNIT3D fork (issue #214). A
+// lapsed key fails every poll until it is replaced, so it gets
+// the same countdown treatment as the login deadline, right beside it.
+const API_KEY_EXPIRY_WINDOW_DAYS = 30
+
+const apiKeyExpirySlot: SlotDefinition<StatCardDeadlineProps> = {
+  id: "api-key-expiry",
+  category: "stat-card",
+  component: StatCard as ComponentType<StatCardDeadlineProps>,
+  priority: 31,
+  span: 2,
+  resolve(ctx) {
+    const expiresAt = metaFor(ctx, "unit3d")?.apiKeyExpiresAt
+    if (!expiresAt || Number.isNaN(new Date(expiresAt).getTime())) return null
+    return {
+      type: "deadline",
+      title: "API Key Expiry",
+      deadlineAt: expiresAt,
+      windowDays: API_KEY_EXPIRY_WINDOW_DAYS,
+      accentColor: ctx.accentColor,
+      tooltip:
+        "When this tracker's API key stops working. Generate a new key on the tracker before then and paste it into the tracker settings.",
     }
   },
 }
@@ -446,7 +527,7 @@ const ggnParkedBadgeSlot: SlotDefinition<SlotBadgeProps> = {
   priority: 20,
   resolve(ctx) {
     const ggMeta = metaFor(ctx, "ggn")
-    if (!ggMeta || ggMeta.parked !== true) return null
+    if (ggMeta?.parked !== true) return null
     return { variant: "warn", label: "Parked" }
   },
 }
@@ -472,11 +553,11 @@ const ggnIrcBadgeSlot: SlotDefinition<SlotBadgeProps> = {
   priority: 22,
   resolve(ctx) {
     const ggMeta = metaFor(ctx, "ggn")
-    if (!ggMeta || ggMeta.onIRC !== true) return null
+    if (ggMeta?.onIRC !== true) return null
     const children = createElement(
       "span",
       { className: "inline-flex items-center gap-2" },
-      createElement(PulseDot, { status: "healthy", size: "sm" }),
+      createElement(StatusDot, { tone: "accent", glow: true, size: "sm" }),
       "IRC"
     )
     return { variant: "default", children }
@@ -740,7 +821,7 @@ const avistazDownloadDisabledBadgeSlot: SlotDefinition<SlotBadgeProps> = {
   priority: 12,
   resolve(ctx) {
     const avMeta = metaFor(ctx, "avistaz")
-    if (!avMeta || avMeta.canDownload !== false) return null
+    if (avMeta?.canDownload !== false) return null
     return { variant: "danger", label: "Downloads Disabled" }
   },
 }
@@ -752,7 +833,7 @@ const avistazUploadDisabledBadgeSlot: SlotDefinition<SlotBadgeProps> = {
   priority: 12,
   resolve(ctx) {
     const avMeta = metaFor(ctx, "avistaz")
-    if (!avMeta || avMeta.canUpload !== false) return null
+    if (avMeta?.canUpload !== false) return null
     return { variant: "danger", label: "Uploads Disabled" }
   },
 }
@@ -862,7 +943,7 @@ const dcDownloadBanBadgeSlot: SlotDefinition<SlotBadgeProps> = {
   priority: 13,
   resolve(ctx) {
     const dcMeta = metaFor(ctx, "digitalcore")
-    if (!dcMeta || dcMeta.downloadBan !== true) return null
+    if (dcMeta?.downloadBan !== true) return null
     return { variant: "danger", label: "Download Ban" }
   },
 }
@@ -874,7 +955,7 @@ const dcUploadBanBadgeSlot: SlotDefinition<SlotBadgeProps> = {
   priority: 13,
   resolve(ctx) {
     const dcMeta = metaFor(ctx, "digitalcore")
-    if (!dcMeta || dcMeta.uploadBan !== true) return null
+    if (dcMeta?.uploadBan !== true) return null
     return { variant: "danger", label: "Upload Ban" }
   },
 }
@@ -886,7 +967,7 @@ const dcHnrWarnedBadgeSlot: SlotDefinition<SlotBadgeProps> = {
   priority: 14,
   resolve(ctx) {
     const dcMeta = metaFor(ctx, "digitalcore")
-    if (!dcMeta || dcMeta.hnrWarned !== true) return null
+    if (dcMeta?.hnrWarned !== true) return null
     return { variant: "warn", label: "HnR Warned" }
   },
 }
@@ -898,7 +979,7 @@ const dcParkedBadgeSlot: SlotDefinition<SlotBadgeProps> = {
   priority: 20,
   resolve(ctx) {
     const dcMeta = metaFor(ctx, "digitalcore")
-    if (!dcMeta || dcMeta.parked !== true) return null
+    if (dcMeta?.parked !== true) return null
     return { variant: "warn", label: "Parked" }
   },
 }
@@ -910,7 +991,7 @@ const dcUnconnectableBadgeSlot: SlotDefinition<SlotBadgeProps> = {
   priority: 20,
   resolve(ctx) {
     const dcMeta = metaFor(ctx, "digitalcore")
-    if (!dcMeta || dcMeta.connectable !== false) return null
+    if (dcMeta?.connectable !== false) return null
     return { variant: "warn", label: "Not Connectable" }
   },
 }
@@ -922,7 +1003,7 @@ const dcSeedboxDonorBadgeSlot: SlotDefinition<SlotBadgeProps> = {
   priority: 11,
   resolve(ctx) {
     const dcMeta = metaFor(ctx, "digitalcore")
-    if (!dcMeta || dcMeta.seedboxDonor !== true) return null
+    if (dcMeta?.seedboxDonor !== true) return null
     return { variant: "accent", label: "Seedbox Donor" }
   },
 }
@@ -955,6 +1036,28 @@ const dcHeartsBadgeSlot: SlotDefinition<SlotBadgeProps> = {
   },
 }
 
+const c411DownloadDisabledBadgeSlot: SlotDefinition<SlotBadgeProps> = {
+  id: "c411-download-disabled",
+  category: "badge",
+  component: SlotBadge,
+  priority: 12,
+  resolve(ctx) {
+    if (metaFor(ctx, "c411")?.canDownload !== false) return null
+    return { variant: "danger", label: "Downloads Disabled" }
+  },
+}
+
+const hawkeDownloadDisabledBadgeSlot: SlotDefinition<SlotBadgeProps> = {
+  id: "hawke-download-disabled",
+  category: "badge",
+  component: SlotBadge,
+  priority: 12,
+  resolve(ctx) {
+    if (metaFor(ctx, "hawke")?.canDownload !== false) return null
+    return { variant: "danger", label: "Downloads Disabled" }
+  },
+}
+
 // ---------------------------------------------------------------------------
 // Exported registry
 // ---------------------------------------------------------------------------
@@ -962,7 +1065,9 @@ const dcHeartsBadgeSlot: SlotDefinition<SlotBadgeProps> = {
 export const SLOT_DEFINITIONS: AnySlotDefinition[] = [
   // stat-card slots
   loginDeadlineSlot,
+  apiKeyExpirySlot,
   goldSlot,
+  yenSlot,
   snatchedNebulanceSlot,
   seedbonusSlot,
   ggnShareScoreCardSlot,
@@ -1018,9 +1123,13 @@ export const SLOT_DEFINITIONS: AnySlotDefinition[] = [
   dcSeedboxDonorBadgeSlot,
   dcInvitesBadgeSlot,
   dcHeartsBadgeSlot,
+  // C411 slots (badge)
+  c411DownloadDisabledBadgeSlot,
+  // HAWKE-UNO slots (badge)
+  hawkeDownloadDisabledBadgeSlot,
 ]
 
-// Shared component lookup — single source for rendering resolved slots
+// Shared component lookup: single source for rendering resolved slots
 const SLOT_COMPONENT_MAP = new Map(SLOT_DEFINITIONS.map((def) => [def.id, def.component]))
 
 export function renderSlotElement(slot: { id: string; props: Record<string, unknown> }): ReactNode {

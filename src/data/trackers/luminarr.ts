@@ -30,8 +30,12 @@ export const luminarr: TrackerRegistryEntry = {
 
   // ── Community ───────────────────────────────────────────────────────
   userClasses: [
-    { name: "Validating", requirements: "New account, no privileges" },
-    { name: "Leech", requirements: "Ratio below threshold. 0 download slots" },
+    { name: "Validating", requirements: "New account, no privileges", outsideLadder: "below" },
+    {
+      name: "Leech",
+      requirements: "Ratio below threshold. 0 download slots",
+      outsideLadder: "below",
+    },
     { name: "User", requirements: "Ratio ≥ 0.6. 5 download slots, can upload" },
     {
       name: "Member",
@@ -89,7 +93,7 @@ export const luminarr: TrackerRegistryEntry = {
       "- Must seed for 72 hours (3 days) minimum",
       "- Applies even to freeleech torrents",
       "- HnR triggers after downloading ≥ 10% and being disconnected for 7 days",
-      "- Pre-warning sent at day 6 — reconnecting resets the 7-day grace period",
+      "- Pre-warning sent at day 6. Reconnecting resets the 7-day grace period",
       "- HnR warnings expire after 4 weeks or can be seeded off",
       "- 3 active warnings → download privileges revoked",
       "- BON can also be used to remove warnings",
@@ -110,7 +114,7 @@ export const luminarr: TrackerRegistryEntry = {
       "",
       "- One account per person per lifetime",
       "- No account sharing, trading, or selling",
-      "- Passkey is personal — do not share torrent files or announce URLs",
+      "- Passkey is personal. Do not share torrent files or announce URLs",
       "- No modified clients or ratio manipulation",
       "",
       "## Uploading",
@@ -123,7 +127,7 @@ export const luminarr: TrackerRegistryEntry = {
 
   // ── Status ──────────────────────────────────────────────────────────
   warning: true,
-  warningNote: "Unverified! Not tested against a live account.",
+  warningNote: "Unverified. Not tested against a live account.",
 
   // ── Flags ───────────────────────────────────────────────────────────
   draft: false,

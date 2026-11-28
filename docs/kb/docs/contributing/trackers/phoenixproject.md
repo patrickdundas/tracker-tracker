@@ -11,7 +11,7 @@
 
 ## Notes
 
-Enrichment is on, so we make a second `?action=user&id=X` call after the first one to grab `warned` status, join date, last access, and better seeding/leeching numbers.
+Enrichment is on, so a second `?action=user&id=X` call follows the first one to grab `warned` status, join date, last access, and better seeding/leeching numbers.
 
 ## Slots
 
@@ -19,8 +19,8 @@ Enrichment is on, so we make a second `?action=user&id=X` call after the first o
 
 **Badges:** `warned`, `donor`, `disabled`, `gazelle-paranoia`, `gazelle-unread`, `gazelle-announcement`
 
-**Stat Cards:** `seedbonus`, `gazelle-tokens`, `perfect-flacs`, `snatched-gazelle`, `torrents-uploaded`, `requests-filled`, `groups-contributed`, `invited`, `gazelle-bounty`, `gazelle-comments` (no `login-deadline` — loginIntervalDays is 0)
+**Stat Cards:** `seedbonus`, `gazelle-tokens`, `perfect-flacs`, `snatched-gazelle`, `torrents-uploaded`, `requests-filled`, `groups-contributed`, `invited`, `gazelle-bounty`, `gazelle-comments` (no `login-deadline`, loginIntervalDays is 0)
 
 **Progress:** none
 
-> `login-deadline` won't show for Phoenix Project because we set `loginIntervalDays` to `0` in the registry.
+> `login-deadline` won't show for Phoenix Project because `loginIntervalDays` is `0` in the registry.

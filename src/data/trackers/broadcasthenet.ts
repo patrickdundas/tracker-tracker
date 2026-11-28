@@ -9,11 +9,12 @@ export const broadcasthenet: TrackerRegistryEntry = {
   abbreviation: "BTN",
   url: "https://broadcasthe.net",
   description:
-    "The top TV tracker, featuring a huge library, well-known internal releasers, great retention, and no ratio requirements.",
+    "The top TV tracker, with a huge library, well-known internal releasers, great retention, and no ratio requirements.",
 
   // ── Platform & API ──────────────────────────────────────────────────
   platform: "btn",
-  apiPath: "https://api.broadcasthe.net/",
+  // BTN's API lives off-domain; the btn adapter owns that host. See btn.ts.
+  apiPath: "/",
 
   // ── Content ─────────────────────────────────────────────────────────
   specialty: "TV",
@@ -21,12 +22,13 @@ export const broadcasthenet: TrackerRegistryEntry = {
   language: "English",
 
   // ── Visual ──────────────────────────────────────────────────────────
-  color: "#ff9800",
-  logo: "",
+  color: "#0a86b5",
+  logo: "/tracker-logos/broadcasthenet_logo.png",
 
   // ── External Links ──────────────────────────────────────────────────
   trackerHubSlug: "broadcas-the-net",
-  statusPageUrl: "https://btn.trackerstatus.info/",
+  statusPageUrl: "",
+  announceHosts: ["landof.tv"],
 
   // ── Community ───────────────────────────────────────────────────────
   userClasses: [],
@@ -42,8 +44,8 @@ export const broadcasthenet: TrackerRegistryEntry = {
   },
 
   // ── Status ──────────────────────────────────────────────────────────
-  warning: false,
-  warningNote: "",
+  warning: true,
+  warningNote: "Unverified. Not tested against a live account.",
 
   // ── Flags ───────────────────────────────────────────────────────────
   draft: false,

@@ -21,7 +21,7 @@ export async function persistSchedulerKey(key: Buffer, settingsId: number): Prom
       .set({ encryptedSchedulerKey: wrapped })
       .where(eq(appSettings.id, settingsId))
   } catch (err) {
-    log.warn({ err }, "Failed to persist scheduler key — polling will not survive restart")
+    log.warn({ err }, "Failed to persist scheduler key, so polling will not survive restart")
   }
 }
 
@@ -44,16 +44,23 @@ export async function loadSchedulerKey(): Promise<Buffer | null> {
 
     const wrappingKey = deriveWrappingKey()
     const keyHex = decrypt(settings.encryptedSchedulerKey, wrappingKey)
-    return Buffer.from(keyHex, "hex")
+    const key = Buffer.from(keyHex, "hex")
+    // The key is always 32 bytes. Any other length would fail every decrypt, so the
+    // scheduler waits for the next login, as it does when the key can't be unwrapped.
+    if (key.length !== 32) {
+      log.error("Stored scheduler key is not 32 bytes, will start after next login")
+      return null
+    }
+    return key
   } catch (err) {
-    log.warn({ err }, "Could not unwrap scheduler key — will start after next login")
+    log.warn({ err }, "Could not unwrap scheduler key, will start after next login")
     return null
   }
 }
 
 /**
  * Clear the stored key from the DB. Called on lockdown, nuke,
- * password change, and restore. NOT called on logout — scheduler
+ * password change, and restore. NOT called on logout. Scheduler
  * persists through logout.
  */
 export async function clearSchedulerKey(settingsId: number): Promise<void> {

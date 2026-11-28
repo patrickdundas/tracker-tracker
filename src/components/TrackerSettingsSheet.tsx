@@ -1,10 +1,12 @@
 // src/components/TrackerSettingsSheet.tsx
 "use client"
 
-import { H2 } from "@typography"
+import { useQuery } from "@tanstack/react-query"
+import { H2, Subtext } from "@typography"
 import clsx from "clsx"
 import { useRouter } from "next/navigation"
 import { type SyntheticEvent, useCallback, useEffect, useState } from "react"
+import { CredentialFields } from "@/components/CredentialFields"
 import {
   Button,
   ConfirmRemove,
@@ -13,21 +15,43 @@ import {
   MaskedSecret,
   Notice,
   QbtTagWarning,
+  Select,
   Sheet,
   Toggle,
 } from "@/components/ui"
 import { ColorPicker } from "@/components/ui/ColorPicker"
 
-import { findRegistryEntry } from "@/data/tracker-registry"
-import { DOCS } from "@/lib/constants"
+import { registryEntryFor } from "@/data/tracker-registry"
+import { useTrackerArchiveDelete } from "@/hooks/useTrackerArchiveDelete"
+import { USE_PROXY_DESCRIPTION } from "@/lib/constants"
+import {
+  buildCredentialBlob,
+  type CredentialValues,
+  credentialFormFor,
+  EMPTY_CREDENTIAL_VALUES,
+  validateCredentialValues,
+} from "@/lib/credential-forms"
 import { localDateStr } from "@/lib/formatters"
+import {
+  MOUSEHOLE_DOCS,
+  MOUSEHOLE_TOKEN_TIP,
+  MOUSEHOLE_URL_PLACEHOLDER,
+  MOUSEHOLE_URL_TIP,
+} from "@/lib/mousehole"
+import { matchTrackerIndexers } from "@/lib/prowlarr/matching"
+import { prowlarrIndexerQueryOptions } from "@/lib/query-options"
 import type { TrackerSummary } from "@/types/api"
 
 interface TrackerSettingsSheetProps {
   open: boolean
   tracker: TrackerSummary
   onClose: () => void
-  onUpdated: () => void
+  /**
+   * Receives the tracker exactly as the PATCH response returned it. The sheet
+   * already holds the post-write row. Consumers must not re-GET it. That extra
+   * round trip adds latency to save/archive.
+   */
+  onUpdated: (updated: TrackerSummary) => void
 }
 
 interface FormState {
@@ -35,11 +59,34 @@ interface FormState {
   color: string
   qbtTag: string
   joinedAt: string
-  baseUrl: string
+  lastAccessAt: string
   useProxy: boolean
   countCrossSeedUnsatisfied: boolean
   hideUnreadBadges: boolean
   mouseholeUrl: string
+  /** AUTO_INDEXER, NO_INDEXER or pinValue(instanceId, indexerId) */
+  prowlarrIndexer: string
+}
+
+// Select values for the Prowlarr picker. Only the sheet uses them; the API
+// takes prowlarrPin and prowlarrOptOut.
+const AUTO_INDEXER = "auto"
+const NO_INDEXER = "none"
+
+function pinValue(instanceId: number, indexerId: number): string {
+  return `${instanceId}:${indexerId}`
+}
+
+function indexerValue(t: TrackerSummary): string {
+  if (t.prowlarrOptOut) return NO_INDEXER
+  return t.prowlarrPin ? pinValue(t.prowlarrPin.instanceId, t.prowlarrPin.indexerId) : AUTO_INDEXER
+}
+
+function indexerPayload(value: string): Record<string, unknown> {
+  if (value === AUTO_INDEXER) return { prowlarrPin: null, prowlarrOptOut: false }
+  if (value === NO_INDEXER) return { prowlarrPin: null, prowlarrOptOut: true }
+  const [instanceId, indexerId] = value.split(":").map(Number)
+  return { prowlarrPin: { instanceId, indexerId }, prowlarrOptOut: false }
 }
 
 function formStateFromTracker(t: TrackerSummary): FormState {
@@ -48,16 +95,26 @@ function formStateFromTracker(t: TrackerSummary): FormState {
     color: t.color,
     qbtTag: t.qbtTag ?? "",
     joinedAt: t.joinedAt ?? "",
-    baseUrl: t.baseUrl,
+    lastAccessAt: t.lastAccessAt ?? "",
     useProxy: t.useProxy ?? false,
     countCrossSeedUnsatisfied: t.countCrossSeedUnsatisfied ?? false,
     hideUnreadBadges: t.hideUnreadBadges ?? false,
     mouseholeUrl: t.mouseholeUrl ?? "",
+    prowlarrIndexer: indexerValue(t),
   }
 }
 
 function TrackerSettingsSheet({ open, tracker, onClose, onUpdated }: TrackerSettingsSheetProps) {
   const router = useRouter()
+  const {
+    archiving,
+    deleting,
+    error: archiveDeleteError,
+    clearError: clearArchiveDeleteError,
+    setActive,
+    remove,
+    syncTrackerCache,
+  } = useTrackerArchiveDelete(tracker.id)
 
   const [form, setForm] = useState<FormState>(() => formStateFromTracker(tracker))
   const updateField = useCallback(<K extends keyof FormState>(key: K, value: FormState[K]) => {
@@ -68,9 +125,35 @@ function TrackerSettingsSheet({ open, tracker, onClose, onUpdated }: TrackerSett
     setForm(formStateFromTracker(tracker))
   }, [tracker])
 
-  const registryEntry = findRegistryEntry(tracker.baseUrl)
+  const registryEntry = registryEntryFor(tracker)
+  const hasLoginPolicy = !!registryEntry?.rules?.loginIntervalDays
 
   const [proxyAvailable, setProxyAvailable] = useState<boolean | null>(null)
+
+  // Empty unless a Prowlarr instance is configured, which hides the picker.
+  const { data: indexerOptions = [] } = useQuery({ ...prowlarrIndexerQueryOptions, enabled: open })
+  const indexerSelectOptions = [
+    { value: AUTO_INDEXER, label: "Match by hostname" },
+    { value: NO_INDEXER, label: "None" },
+    ...indexerOptions.map((o) => ({
+      value: pinValue(o.instanceId, o.indexerId),
+      label: `${o.name} (${o.instanceName})`,
+    })),
+  ]
+  // Matched here rather than read from the tracker, so the hint follows the
+  // selected option before it is saved.
+  const autoMatch = matchTrackerIndexers(
+    { ...tracker, prowlarrInstanceId: null, prowlarrIndexerId: null, prowlarrOptOut: false },
+    indexerOptions
+  )
+  // A pin whose indexer was removed from Prowlarr stays selectable, so saving
+  // other fields does not silently change it.
+  if (!indexerSelectOptions.some((o) => o.value === form.prowlarrIndexer)) {
+    indexerSelectOptions.push({
+      value: form.prowlarrIndexer,
+      label: "Indexer no longer in Prowlarr",
+    })
+  }
 
   useEffect(() => {
     if (!open || proxyAvailable !== null) return
@@ -83,25 +166,34 @@ function TrackerSettingsSheet({ open, tracker, onClose, onUpdated }: TrackerSett
   }, [open, proxyAvailable])
 
   const [changingKey, setChangingKey] = useState(false)
-  const [newApiToken, setNewApiToken] = useState("")
-  const [editAvistazUsername, setEditAvistazUsername] = useState("")
-  const [editAvistazCookies, setEditAvistazCookies] = useState("")
-  const [editDcCookies, setEditDcCookies] = useState("")
+  const [changingMouseholeToken, setChangingMouseholeToken] = useState(false)
+  // Transient like `credentials`, not part of the form. The saved token never
+  // reaches the browser, and a value typed then abandoned must not survive a
+  // close, where MaskedSecret would hide it until the next save sent it.
+  const [mouseholeToken, setMouseholeToken] = useState("")
+  const [credentials, setCredentials] = useState<CredentialValues>(EMPTY_CREDENTIAL_VALUES)
+  const credentialForm = credentialFormFor({
+    platform: tracker.platformType,
+    gazelleEnrich: registryEntry?.gazelleEnrich,
+  })
+
+  const setCredentialField = useCallback((field: keyof CredentialValues, value: string) => {
+    setCredentials((prev) => ({ ...prev, [field]: value }))
+  }, [])
 
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [saving, setSaving] = useState(false)
-  const [deleting, setDeleting] = useState(false)
+  const busy = saving || archiving || deleting
 
   const resetTransientState = useCallback(() => {
     setChangingKey(false)
-    setNewApiToken("")
-    setEditAvistazUsername("")
-    setEditAvistazCookies("")
-    setEditDcCookies("")
+    setChangingMouseholeToken(false)
+    setMouseholeToken("")
+    setCredentials(EMPTY_CREDENTIAL_VALUES)
     setErrors({})
+    clearArchiveDeleteError()
     setSaving(false)
-    setDeleting(false)
-  }, [])
+  }, [clearArchiveDeleteError])
 
   function handleClose() {
     resetTransientState()
@@ -113,30 +205,13 @@ function TrackerSettingsSheet({ open, tracker, onClose, onUpdated }: TrackerSett
 
     const validationErrors: Record<string, string> = {}
     if (!form.name.trim()) validationErrors.name = "Name is required"
-    if (!form.baseUrl.trim()) {
-      validationErrors.baseUrl = "Base URL is required"
-    } else {
-      try {
-        new URL(form.baseUrl)
-      } catch {
-        validationErrors.baseUrl = "Invalid URL"
-      }
-    }
-    if (changingKey && tracker.platformType === "digitalcore") {
-      const trimmed = editDcCookies.trim()
-      if (!trimmed) {
-        validationErrors.apiToken = "Session cookies are required"
-      } else {
-        const hasUid = /(?:^|;\s*)uid=([^;]+)/.test(trimmed)
-        const hasPass = /(?:^|;\s*)pass=([^;]+)/.test(trimmed)
-        if (!hasUid || !hasPass) {
-          validationErrors.apiToken = "Cookie string must contain both uid and pass values"
-        }
-      }
-    } else if (changingKey && tracker.platformType !== "avistaz" && !newApiToken.trim()) {
-      validationErrors.apiToken = "API token cannot be empty"
+    // AvistaZ is deliberately absent here, see the submit-time check below.
+    if (changingKey && credentialForm.kind !== "cookies-username") {
+      const credentialError = validateCredentialValues(credentialForm, credentials)
+      if (credentialError) validationErrors.apiToken = credentialError
     }
 
+    clearArchiveDeleteError()
     if (Object.keys(validationErrors).length > 0) {
       setErrors(validationErrors)
       return
@@ -145,32 +220,20 @@ function TrackerSettingsSheet({ open, tracker, onClose, onUpdated }: TrackerSett
     setErrors({})
     setSaving(true)
 
-    let trimmedToken = newApiToken.trim()
+    let trimmedToken = ""
 
-    if (changingKey && tracker.platformType === "avistaz") {
-      if (!editAvistazUsername.trim() || !editAvistazCookies.trim()) {
-        setErrors({ apiToken: "Username and cookies are required" })
-        setSaving(false)
-        return
+    if (changingKey) {
+      // AvistaZ credentials are checked after the name check above, so a
+      // submit with an empty name reports the name first.
+      if (credentialForm.kind === "cookies-username") {
+        const credentialError = validateCredentialValues(credentialForm, credentials)
+        if (credentialError) {
+          setErrors({ apiToken: credentialError })
+          setSaving(false)
+          return
+        }
       }
-      trimmedToken = JSON.stringify({
-        cookies: editAvistazCookies.trim(),
-        userAgent: navigator.userAgent,
-        username: editAvistazUsername.trim(),
-      })
-    } else if (changingKey && tracker.platformType === "digitalcore") {
-      const trimmed = editDcCookies.trim()
-      const uidMatch = trimmed.match(/(?:^|;\s*)uid=([^;]+)/)
-      const passMatch = trimmed.match(/(?:^|;\s*)pass=([^;]+)/)
-      if (!uidMatch || !passMatch) {
-        setErrors({ apiToken: "Cookie string must contain both uid and pass values" })
-        setSaving(false)
-        return
-      }
-      trimmedToken = JSON.stringify({
-        uid: uidMatch[1].trim(),
-        pass: passMatch[1].trim(),
-      })
+      trimmedToken = buildCredentialBlob(credentialForm, credentials, navigator.userAgent)
     }
 
     // Test the new API key before saving
@@ -179,10 +242,13 @@ function TrackerSettingsSheet({ open, tracker, onClose, onUpdated }: TrackerSett
         const testRes = await fetch("/api/trackers/test-connection", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          // The route takes the address and platform from the registry entry
+          // the slug names, and refuses a row with none. The test takes the
+          // route the toggle sets for polls.
           body: JSON.stringify({
-            baseUrl: form.baseUrl.trim(),
+            slug: tracker.registrySlug,
             apiToken: trimmedToken,
-            platformType: tracker.platformType,
+            useProxy: form.useProxy,
           }),
         })
         if (!testRes.ok) {
@@ -191,18 +257,8 @@ function TrackerSettingsSheet({ open, tracker, onClose, onUpdated }: TrackerSett
           setSaving(false)
           return
         }
-        if (tracker.platformType === "avistaz") {
-          const testJson = await testRes.json().catch(() => ({}))
-          if ((testJson as Record<string, unknown>).capturedUserAgent) {
-            trimmedToken = JSON.stringify({
-              cookies: editAvistazCookies.trim(),
-              userAgent: (testJson as Record<string, string>).capturedUserAgent,
-              username: editAvistazUsername.trim(),
-            })
-          }
-        }
       } catch {
-        setErrors({ apiToken: "Could not verify API key — check your connection" })
+        setErrors({ apiToken: "Could not verify API key. Check your connection" })
         setSaving(false)
         return
       }
@@ -211,17 +267,28 @@ function TrackerSettingsSheet({ open, tracker, onClose, onUpdated }: TrackerSett
     const payload: Record<string, unknown> = {
       name: form.name.trim(),
       color: form.color,
-      baseUrl: form.baseUrl.trim(),
       qbtTag: form.qbtTag.trim(),
       joinedAt: form.joinedAt || null,
+      lastAccessAt: form.lastAccessAt || null,
       useProxy: form.useProxy,
       countCrossSeedUnsatisfied: form.countCrossSeedUnsatisfied,
       hideUnreadBadges: form.hideUnreadBadges,
-      mouseholeUrl: form.mouseholeUrl.trim() || null,
+      mouseholeUrl: form.mouseholeUrl.trim(),
     }
 
     if (changingKey && trimmedToken) {
       payload.apiToken = trimmedToken
+    }
+
+    if (form.prowlarrIndexer !== indexerValue(tracker)) {
+      Object.assign(payload, indexerPayload(form.prowlarrIndexer))
+    }
+
+    // mouseholeToken travels only with a new value, so a save with the field
+    // blank keeps a saved token. Emptying the URL clears both on the server.
+    const trimmedMouseholeToken = mouseholeToken.trim()
+    if (trimmedMouseholeToken) {
+      payload.mouseholeToken = trimmedMouseholeToken
     }
 
     try {
@@ -238,57 +305,37 @@ function TrackerSettingsSheet({ open, tracker, onClose, onUpdated }: TrackerSett
         return
       }
 
+      // PATCH /api/trackers/[id] returns the freshly-read row. This is the
+      // post-write truth. No follow-up GET needed.
+      const updated = (await res.json()) as TrackerSummary
+      syncTrackerCache(updated)
+
       resetTransientState()
-      onUpdated()
+      onUpdated(updated)
       onClose()
     } catch {
-      setErrors({ form: "Network error — please try again" })
+      setErrors({ form: "Network error. Please try again" })
       setSaving(false)
     }
   }
 
   async function handleArchive() {
-    setSaving(true)
-    try {
-      const res = await fetch(`/api/trackers/${tracker.id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ isActive: !tracker.isActive }),
-      })
-
-      if (res.ok) {
-        onUpdated()
-        onClose()
-      }
-    } catch {
-      setErrors({ form: "Failed to update archive status" })
-    } finally {
-      setSaving(false)
-    }
+    setErrors({})
+    const updated = await setActive(!tracker.isActive)
+    if (!updated) return
+    onUpdated(updated)
+    onClose()
   }
 
   async function handleDelete() {
-    setDeleting(true)
-    try {
-      const res = await fetch(`/api/trackers/${tracker.id}`, {
-        method: "DELETE",
-      })
-
-      if (res.ok) {
-        onClose()
-        router.push("/")
-      } else {
-        setErrors({ form: "Failed to delete tracker" })
-        setDeleting(false)
-      }
-    } catch {
-      setErrors({ form: "Network error during delete" })
-      setDeleting(false)
-    }
+    setErrors({})
+    if (!(await remove())) return
+    onClose()
+    router.push("/")
   }
 
   return (
-    <Sheet open={open} onClose={handleClose} title="Tracker Settings" busy={saving || deleting}>
+    <Sheet open={open} onClose={handleClose} title="Tracker Settings" busy={busy}>
       <div className="flex flex-col p-6 pb-8 gap-5">
         {/* Form */}
         <form onSubmit={handleSave} className="flex flex-col gap-4">
@@ -300,107 +347,17 @@ function TrackerSettingsSheet({ open, tracker, onClose, onUpdated }: TrackerSett
             error={errors.name}
           />
 
-          <Input
-            label="Base URL"
-            value={form.baseUrl}
-            onChange={(e) => updateField("baseUrl", e.target.value)}
-            placeholder="https://aither.cc"
-            error={errors.baseUrl}
-          />
-
-          {/* API Key — show status or change input */}
+          {/* Credentials. Show the masked status or the change input. */}
           <div className="flex flex-col gap-1">
-            <H2 className="uppercase tracking-wider">API Key</H2>
-            {changingKey && tracker.platformType === "avistaz" ? (
+            <H2 className="uppercase tracking-wider">Credentials</H2>
+            {changingKey ? (
               <div className="flex flex-col gap-2">
-                <Input
-                  label="Username"
-                  autoComplete="off"
-                  data-1p-ignore
-                  value={editAvistazUsername}
-                  onChange={(e) => setEditAvistazUsername(e.target.value)}
-                  placeholder="Your username on this tracker"
-                />
-                <div className="flex flex-col gap-1">
-                  <label
-                    htmlFor="edit-avistaz-cookies"
-                    className="text-xs uppercase tracking-wider text-secondary font-mono"
-                  >
-                    Browser Cookies
-                  </label>
-                  <textarea
-                    id="edit-avistaz-cookies"
-                    autoComplete="off"
-                    data-1p-ignore
-                    value={editAvistazCookies}
-                    onChange={(e) => setEditAvistazCookies(e.target.value)}
-                    placeholder="Paste Cookie header from DevTools"
-                    rows={3}
-                    className="w-full rounded-nm-sm bg-control-bg px-3 py-2 text-sm text-primary border border-transparent focus:border-accent focus:outline-none font-mono resize-y"
-                  />
-                </div>
-                <Notice message={errors.apiToken} />
-                <Button
-                  variant="minimal"
-                  size="sm"
-                  text="Cancel"
-                  className="self-start"
-                  onClick={() => {
-                    setChangingKey(false)
-                    setEditAvistazUsername("")
-                    setEditAvistazCookies("")
-                    setErrors({})
-                  }}
-                />
-              </div>
-            ) : changingKey && tracker.platformType === "digitalcore" ? (
-              <div className="flex flex-col gap-2">
-                <div className="flex items-center gap-1">
-                  <label
-                    htmlFor="edit-dc-cookies"
-                    className="text-xs uppercase tracking-wider text-secondary font-sans font-medium"
-                  >
-                    Session Cookies
-                  </label>
-                  <InfoTip
-                    content="Open DevTools (F12) → Network → any request → copy the Cookie header value."
-                    size="sm"
-                    docs={DOCS.ADDING_A_TRACKER}
-                  />
-                </div>
-                <textarea
-                  id="edit-dc-cookies"
-                  autoComplete="off"
-                  data-1p-ignore
-                  value={editDcCookies}
-                  onChange={(e) => setEditDcCookies(e.target.value)}
-                  placeholder="uid=56954; pass=abc123def456..."
-                  rows={2}
-                  className="w-full font-mono text-sm text-primary bg-control-bg rounded-nm-md px-4 py-3 placeholder:text-muted nm-inset focus:outline-none focus:nm-focus border-0 resize-y"
-                />
-                <Notice message={errors.apiToken} />
-                <Button
-                  variant="minimal"
-                  size="sm"
-                  text="Cancel"
-                  className="self-start"
-                  onClick={() => {
-                    setChangingKey(false)
-                    setEditDcCookies("")
-                    setErrors({})
-                  }}
-                />
-              </div>
-            ) : changingKey ? (
-              <div className="flex flex-col gap-2">
-                <Input
-                  type="password"
-                  autoComplete="off"
-                  data-1p-ignore
-                  value={newApiToken}
-                  onChange={(e) => setNewApiToken(e.target.value)}
-                  placeholder="Paste API token"
+                <CredentialFields
+                  form={credentialForm}
+                  values={credentials}
+                  onChange={setCredentialField}
                   error={errors.apiToken}
+                  surface="sheet"
                 />
                 <Button
                   variant="minimal"
@@ -409,55 +366,87 @@ function TrackerSettingsSheet({ open, tracker, onClose, onUpdated }: TrackerSett
                   className="self-start"
                   onClick={() => {
                     setChangingKey(false)
-                    setNewApiToken("")
-                    setEditAvistazUsername("")
-                    setEditAvistazCookies("")
+                    setCredentials(EMPTY_CREDENTIAL_VALUES)
                     setErrors({})
                   }}
                 />
               </div>
             ) : (
-              <MaskedSecret onChangeClick={() => setChangingKey(true)} />
+              // test-connection and the save both refuse a key for a row with no
+              // tracker. An unlinked row gets a new key by being linked.
+              <MaskedSecret
+                onChangeClick={tracker.linked ? () => setChangingKey(true) : undefined}
+              />
             )}
           </div>
 
           <div className="flex flex-col gap-1">
             <Input
-              label="qBittorrent Tag"
+              label="Client Tag"
               value={form.qbtTag}
               onChange={(e) => updateField("qbtTag", e.target.value)}
               placeholder="i.e, aither"
             />
+            <Subtext>
+              Optional. The qBittorrent tag or Transmission label on this tracker's torrents.
+            </Subtext>
             <QbtTagWarning tag={form.qbtTag} />
           </div>
 
           {tracker.platformType === "mam" && (
-            <div className="flex items-center gap-1">
+            <>
               <Input
                 label="Mousehole URL (optional)"
+                tooltip={MOUSEHOLE_URL_TIP}
+                docs={MOUSEHOLE_DOCS}
                 value={form.mouseholeUrl}
                 onChange={(e) => updateField("mouseholeUrl", e.target.value)}
-                placeholder="http://localhost:7001"
+                placeholder={MOUSEHOLE_URL_PLACEHOLDER}
               />
-              <InfoTip
-                content="If you run Mousehole to manage your MAM seedbox IP, enter its URL here to see status and trigger updates from Tracker Tracker."
-                size="sm"
-                docs={{
-                  href: "https://github.com/t-mart/mousehole",
-                  description: "Mousehole on GitHub",
-                }}
-              />
-            </div>
+              {tracker.hasMouseholeToken && !changingMouseholeToken ? (
+                <div className="flex flex-col gap-1 w-full">
+                  {/* The label row Input draws, for a field that has no input yet. */}
+                  <div className="flex items-center gap-1">
+                    <span className="text-xs font-sans font-medium text-secondary uppercase tracking-wider">
+                      Mousehole API token
+                    </span>
+                    <InfoTip content={MOUSEHOLE_TOKEN_TIP} size="sm" />
+                  </div>
+                  <MaskedSecret onChangeClick={() => setChangingMouseholeToken(true)} />
+                </div>
+              ) : (
+                <div className="flex flex-col gap-2 w-full">
+                  <Input
+                    type="password"
+                    label="Mousehole API token"
+                    tooltip={MOUSEHOLE_TOKEN_TIP}
+                    name="tracker-mousehole-token"
+                    autoComplete="off"
+                    data-1p-ignore
+                    value={mouseholeToken}
+                    onChange={(e) => setMouseholeToken(e.target.value)}
+                    placeholder="••••••••"
+                  />
+                  {changingMouseholeToken && (
+                    <Button
+                      variant="minimal"
+                      size="sm"
+                      text="Cancel"
+                      className="self-start"
+                      onClick={() => {
+                        setChangingMouseholeToken(false)
+                        setMouseholeToken("")
+                      }}
+                    />
+                  )}
+                </div>
+              )}
+            </>
           )}
 
           <ColorPicker label="Color" value={form.color} onChange={(v) => updateField("color", v)} />
 
-          {!(
-            registryEntry?.gazelleEnrich ||
-            tracker.platformType === "ggn" ||
-            tracker.platformType === "avistaz" ||
-            tracker.platformType === "digitalcore"
-          ) && (
+          {!credentialForm.hidesJoinDate && (
             <div>
               <label
                 htmlFor="settings-joined-at"
@@ -481,6 +470,46 @@ function TrackerSettingsSheet({ open, tracker, onClose, onUpdated }: TrackerSett
             </div>
           )}
 
+          <div>
+            <div className="flex items-center justify-between mb-1 gap-2">
+              <label
+                htmlFor="settings-last-access-at"
+                className="text-xs font-sans font-medium text-secondary uppercase tracking-wider"
+              >
+                Last Login
+              </label>
+              {/* Fills the date field only. Save still writes it. Unsaved edits
+                  survive. */}
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => updateField("lastAccessAt", localDateStr())}
+                disabled={busy}
+                text="Today"
+              />
+            </div>
+            <input
+              id="settings-last-access-at"
+              type="date"
+              value={form.lastAccessAt}
+              max={localDateStr()}
+              onChange={(e) => updateField("lastAccessAt", e.target.value)}
+              className={clsx(
+                "w-full font-mono text-sm text-primary cursor-pointer border-0",
+                "bg-control-bg px-4 py-3 nm-inset focus:outline-none rounded-nm-md",
+                !form.lastAccessAt && "text-muted"
+              )}
+              style={{ colorScheme: "dark" }}
+            />
+            <p className="text-xs font-sans text-muted mt-1">
+              {tracker.lastAccessAt
+                ? `Currently recorded: ${tracker.lastAccessAt}`
+                : "Not recorded yet."}
+              {!hasLoginPolicy &&
+                " This tracker has no login-interval policy, so no dashboard timer will appear. This is for your own records."}
+            </p>
+          </div>
+
           <Toggle
             label="Use proxy"
             checked={form.useProxy}
@@ -488,8 +517,10 @@ function TrackerSettingsSheet({ open, tracker, onClose, onUpdated }: TrackerSett
             disabled={!proxyAvailable || proxyAvailable === null}
             description={
               proxyAvailable
-                ? "Route API requests for this tracker through the global proxy configured in Settings."
-                : "No proxy configured. Enable a proxy in Settings first."
+                ? USE_PROXY_DESCRIPTION
+                : proxyAvailable === false && form.useProxy
+                  ? "The proxy is off in Settings, so this tracker polls directly. It uses the proxy again once the proxy is back on."
+                  : "No proxy configured. Enable a proxy in Settings first."
             }
           />
 
@@ -509,12 +540,36 @@ function TrackerSettingsSheet({ open, tracker, onClose, onUpdated }: TrackerSett
             />
           )}
 
-          <Notice message={errors.form} />
+          {indexerOptions.length > 0 && (
+            <div className="flex flex-col gap-1">
+              <Select
+                label="Prowlarr Indexer"
+                ariaLabel="Prowlarr indexer"
+                size="md"
+                value={form.prowlarrIndexer}
+                onChange={(v) => updateField("prowlarrIndexer", v)}
+                options={indexerSelectOptions}
+              />
+              {form.prowlarrIndexer === AUTO_INDEXER && (
+                <p className="text-xs font-sans text-muted mt-1">
+                  {autoMatch
+                    ? `Matched: ${autoMatch.indexers.map((i) => i.name).join(", ")}.`
+                    : "No indexer shares this tracker's hostname."}
+                </p>
+              )}
+            </div>
+          )}
+
+          <Notice message={errors.form ?? archiveDeleteError} />
 
           {/* Save / Cancel */}
           <div className="flex gap-3 pt-1 justify-end">
             <Button variant="ghost" onClick={handleClose} text="Cancel" />
-            <Button type="submit" disabled={saving} text={saving ? "Saving..." : "Save Changes"} />
+            <Button
+              type="submit"
+              disabled={saving || archiving}
+              text={saving ? "Saving…" : "Save Changes"}
+            />
           </div>
         </form>
 
@@ -529,15 +584,17 @@ function TrackerSettingsSheet({ open, tracker, onClose, onUpdated }: TrackerSett
               variant="secondary"
               size="sm"
               onClick={handleArchive}
-              disabled={saving}
+              loading={archiving}
+              disabled={saving || archiving || deleting}
               text={tracker.isActive ? "Archive" : "Reactivate"}
             />
 
             <ConfirmRemove
               label="Delete"
               confirmLabel="Confirm Delete"
-              busyLabel="Deleting..."
+              busyLabel="Deleting…"
               busy={deleting}
+              disabled={archiving || deleting}
               onConfirm={handleDelete}
             />
           </div>

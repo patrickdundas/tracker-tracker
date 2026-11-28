@@ -1,6 +1,7 @@
 // src/components/tracker-detail/PollLog.tsx
 "use client"
 
+import { InfinitySign } from "@icons"
 import clsx from "clsx"
 import { useState } from "react"
 import { Button } from "@/components/ui/Button"
@@ -14,6 +15,32 @@ interface PollLogProps {
   lastError: string | null
   lastErrorAt: string | null
   userPausedAt?: string | null
+}
+
+/**
+ * The `Snapshot` wire type has no `ratioIsInfinite` flag (unlike
+ * `TrackerLatestStats`. See tracker-serializer.ts). An infinite ratio
+ * (uploaded > 0, downloaded === 0) arrives here as a bare `ratio: null`,
+ * indistinguishable from a genuinely unmeasured poll. Re-derive it from the
+ * byte totals using the serializer's own predicate (tracker-serializer.ts:60)
+ * rather than reinventing one; falls through to the stored value otherwise,
+ * so a real "unmeasured" snapshot still shows as unmeasured.
+ */
+function snapshotRatio(snap: Snapshot): number | null {
+  return BigInt(snap.downloadedBytes) === 0n && BigInt(snap.uploadedBytes) > 0n
+    ? Number.POSITIVE_INFINITY
+    : snap.ratio
+}
+
+function RatioText({ ratio }: { ratio: number | null }) {
+  const text = formatRatioDisplay(ratio)
+  if (!text.startsWith("∞")) return text
+  return (
+    <>
+      <InfinitySign />
+      {text.slice(1)}
+    </>
+  )
 }
 
 export function PollLog({
@@ -79,7 +106,9 @@ export function PollLog({
                   <span className="text-secondary">
                     {formatBytesFromString(snap.downloadedBytes)} ↓
                   </span>
-                  <span className="text-secondary">{formatRatioDisplay(snap.ratio)}</span>
+                  <span className="text-secondary">
+                    <RatioText ratio={snapshotRatio(snap)} />
+                  </span>
                   {snap.isManual && (
                     <span className="text-accent/60 text-[10px] uppercase tracking-wider">
                       Manual

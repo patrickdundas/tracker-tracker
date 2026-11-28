@@ -1,13 +1,14 @@
 // src/lib/server-data.ts
 //
 // Functions: fetchSettings, serializeSettingsResponse, getSettingsForClient,
-// getTrackerListForDashboard, getTrackerForClient, getSnapshotBucket,
+// getTrackerListForDashboard, isRegistrySlugHeld, getTrackerForClient, getSnapshotBucket,
 // getSnapshotsForTracker, getFleetSnapshots, getTagGroupsWithMembers,
 // getProxyTrackers, getDatabaseSize, getDatabaseSizeBytes, recordDatabaseSize,
 // getDbSizeHistory, fetchDownloadClients, serializeDownloadClientResponse,
-// fetchNotificationTargets, serializeNotificationTarget
+// fetchNotificationTargets, serializeNotificationTarget, fetchProwlarrInstances,
+// serializeProwlarrInstance
 // Constants: settingsColumns, trackerColumns, snapshotColumns, clientColumns,
-// notificationTargetColumns
+// notificationTargetColumns, prowlarrInstanceColumns
 //
 // Server-side data fetchers: single source of truth for safe DB queries
 // that return client-safe shapes. Used by both API route handlers and
@@ -19,19 +20,25 @@
 //     failedLoginAttempts, lockedUntil, encryptedProxyPassword,
 //     encryptedBackupPassword, encryptedSchedulerKey
 //   trackers: encryptedApiToken
-//   downloadClients: encryptedUsername, encryptedPassword
+//   downloadClients: encryptedUsername, encryptedPassword, encryptedApiKey,
+//     encryptedUrlPath
 //   notificationTargets: encryptedConfig
+//   prowlarrInstances: encryptedApiKey
 
 import "server-only"
 
 import { and, asc, desc, eq, gte, sql } from "drizzle-orm"
+import { trackerSiteFor } from "@/data/tracker-registry"
 import { DEFAULT_TRACKER_COLOR } from "@/lib/constants"
 import { db } from "@/lib/db"
+import { registryEntryForStoredUrl } from "@/lib/db/backfill-registry-slug"
 import {
   appSettings,
   dbSizeHistory,
   downloadClients,
   notificationTargets,
+  prowlarrIndexers,
+  prowlarrInstances,
   tagGroupMembers,
   tagGroups as tagGroupsTable,
   trackerSnapshots,
@@ -41,21 +48,28 @@ import { parseQbitmanageTags } from "@/lib/download-clients/qbt/qbitmanage-defau
 import { localDateStr } from "@/lib/formatters"
 import { SNAPSHOT_QUERY_MAX } from "@/lib/limits"
 import { createPrivacyMaskSync } from "@/lib/privacy-db"
+import { loadTrackerProwlarrStates } from "@/lib/prowlarr/sync"
 import { serializeTrackerResponse } from "@/lib/tracker-serializer"
-import type { Snapshot, TagGroup, TagGroupChartType, TrackerSummary } from "@/types/api"
+import { isProxyUsable } from "@/lib/tunnel"
+import type {
+  SafeProwlarrInstance,
+  Snapshot,
+  TagGroup,
+  TagGroupChartType,
+  TrackerSummary,
+} from "@/types/api"
 
 // ---------------------------------------------------------------------------
 // Settings
 // ---------------------------------------------------------------------------
 
 /**
- * Explicit column projection for appSettings. Uses allowlisted columns only —
- * encrypted/sensitive fields are structurally excluded at the query level.
+ * Explicit column projection for appSettings. Uses allowlisted columns only.
+ * Encrypted/sensitive fields are structurally excluded at the query level.
  *
- * Note: `hasProxyPassword` and `hasBackupPassword` select the encrypted column
- * references so the serializer can coerce them to booleans. The raw ciphertext
- * is never returned to clients and serializeSettingsResponse() converts these to
- * `!!value` before the data leaves the server.
+ * The has* entries select encrypted columns so serializeSettingsResponse() can
+ * reduce them to booleans before anything leaves the server.
+ * @internal
  */
 export const settingsColumns = {
   storeUsernames: appSettings.storeUsernames,
@@ -72,7 +86,6 @@ export const settingsColumns = {
   proxyPort: appSettings.proxyPort,
   proxyUsername: appSettings.proxyUsername,
   hasProxyPassword: appSettings.encryptedProxyPassword,
-  hasPtpimgKey: appSettings.encryptedPtpimgApiKey,
   hasOeimgKey: appSettings.encryptedOeimgApiKey,
   hasImgbbKey: appSettings.encryptedImgbbApiKey,
   qbitmanageEnabled: appSettings.qbitmanageEnabled,
@@ -83,6 +96,7 @@ export const settingsColumns = {
   backupEncryptionEnabled: appSettings.backupEncryptionEnabled,
   hasBackupPassword: appSettings.encryptedBackupPassword,
   backupStoragePath: appSettings.backupStoragePath,
+  credentialVaultEnabled: appSettings.credentialVaultEnabled,
 }
 
 export function fetchSettings() {
@@ -111,7 +125,8 @@ export function serializeSettingsResponse(row: SettingsRow) {
     proxyPort: row.proxyPort,
     proxyUsername: row.proxyUsername,
     hasProxyPassword: !!row.hasProxyPassword,
-    hasPtpimgKey: !!row.hasPtpimgKey,
+    // Whether Add Tracker offers the proxy. Decided here, without the password.
+    proxyUsable: isProxyUsable(row),
     hasOeimgKey: !!row.hasOeimgKey,
     hasImgbbKey: !!row.hasImgbbKey,
     qbitmanageEnabled: row.qbitmanageEnabled,
@@ -122,11 +137,12 @@ export function serializeSettingsResponse(row: SettingsRow) {
     backupEncryptionEnabled: row.backupEncryptionEnabled,
     hasBackupPassword: !!row.hasBackupPassword,
     backupStoragePath: row.backupStoragePath,
+    credentialVaultEnabled: row.credentialVaultEnabled,
   }
 }
 
 /**
- * fetches settings and serializes for the client.
+ * Fetches settings and serializes for the client.
  * Returns null if no settings row exists (app not yet configured).
  */
 export async function getSettingsForClient() {
@@ -145,7 +161,7 @@ export async function getSettingsForClient() {
  * ciphertext never enters server process memory. Also excludes cachedTorrents
  * (potentially large JSONB) and cachedTorrentsAt (internal scheduler state).
  */
-export const clientColumns = {
+const clientColumns = {
   id: downloadClients.id,
   name: downloadClients.name,
   type: downloadClients.type,
@@ -153,10 +169,17 @@ export const clientColumns = {
   host: downloadClients.host,
   port: downloadClients.port,
   useSsl: downloadClients.useSsl,
-  hasCredentials:
-    sql<boolean>`(${downloadClients.encryptedUsername} IS NOT NULL AND ${downloadClients.encryptedPassword} IS NOT NULL)`.as(
-      "has_credentials"
-    ),
+  authMethod: downloadClients.authMethod,
+  // Whether a credential has ever been stored, per auth mode. Deliberately
+  // tests the ciphertext, not the secret: a blank username/password is a valid
+  // qBittorrent localhost-bypass setup and still counts as configured.
+  hasCredentials: sql<boolean>`(CASE WHEN ${downloadClients.authMethod} = 'apikey'
+        THEN ${downloadClients.encryptedApiKey} <> ''
+        ELSE ${downloadClients.encryptedUsername} IS NOT NULL AND ${downloadClients.encryptedPassword} IS NOT NULL
+      END)`.as("has_credentials"),
+  // The URL path prefix may carry a proxy API key, so it is reduced to a
+  // presence boolean before leaving the server.
+  hasUrlPath: sql<boolean>`(${downloadClients.encryptedUrlPath} <> '')`.as("has_url_path"),
   pollIntervalSeconds: downloadClients.pollIntervalSeconds,
   isDefault: downloadClients.isDefault,
   crossSeedTags: downloadClients.crossSeedTags,
@@ -185,6 +208,53 @@ export function serializeDownloadClientResponse(row: DownloadClientListRow) {
 }
 
 // ---------------------------------------------------------------------------
+// Prowlarr instances
+// ---------------------------------------------------------------------------
+
+/**
+ * Reduces the API key to a presence boolean in SQL, like clientColumns.
+ * @internal
+ */
+export const prowlarrInstanceColumns = {
+  id: prowlarrInstances.id,
+  name: prowlarrInstances.name,
+  url: prowlarrInstances.url,
+  hasApiKey: sql<boolean>`(${prowlarrInstances.encryptedApiKey} IS NOT NULL)`.as("has_api_key"),
+  enabled: prowlarrInstances.enabled,
+  lastPolledAt: prowlarrInstances.lastPolledAt,
+  lastError: prowlarrInstances.lastError,
+  errorSince: prowlarrInstances.errorSince,
+  indexersReadAt: prowlarrInstances.indexersReadAt,
+  statsReadAt: prowlarrInstances.statsReadAt,
+  version: prowlarrInstances.version,
+  indexerCount:
+    sql<number>`(SELECT COUNT(*)::int FROM ${prowlarrIndexers} WHERE ${prowlarrIndexers.instanceId} = ${prowlarrInstances.id})`.as(
+      "indexer_count"
+    ),
+  createdAt: prowlarrInstances.createdAt,
+  updatedAt: prowlarrInstances.updatedAt,
+}
+
+export function fetchProwlarrInstances() {
+  return db.select(prowlarrInstanceColumns).from(prowlarrInstances).orderBy(prowlarrInstances.id)
+}
+
+export type ProwlarrInstanceListRow = Awaited<ReturnType<typeof fetchProwlarrInstances>>[number]
+
+export function serializeProwlarrInstance(row: ProwlarrInstanceListRow): SafeProwlarrInstance {
+  return {
+    ...row,
+    indexerCount: Number(row.indexerCount) || 0,
+    lastPolledAt: row.lastPolledAt?.toISOString() ?? null,
+    indexersReadAt: row.indexersReadAt?.toISOString() ?? null,
+    statsReadAt: row.statsReadAt?.toISOString() ?? null,
+    errorSince: row.errorSince?.toISOString() ?? null,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Notification targets
 // ---------------------------------------------------------------------------
 
@@ -192,6 +262,7 @@ export function serializeDownloadClientResponse(row: DownloadClientListRow) {
  * Explicit column projection for notificationTargets. Excludes encryptedConfig
  * at the query level via a SQL boolean expression so the ciphertext never
  * enters server process memory.
+ * @internal
  */
 export const notificationTargetColumns = {
   id: notificationTargets.id,
@@ -244,9 +315,11 @@ export function serializeNotificationTarget(row: NotificationTargetRow) {
 
 /**
  * Explicit column projection for trackers. Excludes encryptedApiToken at the
- * query level so the ciphertext never enters server process memory. Also
+ * query level so the ciphertext never enters server process memory, and
+ * reduces encryptedMouseholeToken to a boolean in SQL for the same reason. Also
  * excludes avatarData (potentially large base64) since the serializer
  * doesn't include it. Avatars are served via a dedicated API route.
+ * @internal
  */
 export const trackerColumns = {
   id: trackers.id,
@@ -254,6 +327,7 @@ export const trackerColumns = {
   baseUrl: trackers.baseUrl,
   apiPath: trackers.apiPath,
   platformType: trackers.platformType,
+  registrySlug: trackers.registrySlug,
   isActive: trackers.isActive,
   lastPolledAt: trackers.lastPolledAt,
   lastError: trackers.lastError,
@@ -264,6 +338,9 @@ export const trackerColumns = {
   color: trackers.color,
   qbtTag: trackers.qbtTag,
   mouseholeUrl: trackers.mouseholeUrl,
+  hasMouseholeToken: sql<boolean>`(${trackers.encryptedMouseholeToken} IS NOT NULL)`.as(
+    "has_mousehole_token"
+  ),
   remoteUserId: trackers.remoteUserId,
   platformMeta: trackers.platformMeta,
   useProxy: trackers.useProxy,
@@ -274,6 +351,9 @@ export const trackerColumns = {
   joinedAt: trackers.joinedAt,
   lastAccessAt: trackers.lastAccessAt,
   profileUrl: trackers.profileUrl,
+  prowlarrInstanceId: trackers.prowlarrInstanceId,
+  prowlarrIndexerId: trackers.prowlarrIndexerId,
+  prowlarrOptOut: trackers.prowlarrOptOut,
   createdAt: trackers.createdAt,
   updatedAt: trackers.updatedAt,
 }
@@ -293,18 +373,45 @@ export async function getTrackerListForDashboard(): Promise<TrackerSummary[]> {
   ])
 
   // Enforce masking at response time
-  // Fallback true = "store usernames" = no masking. Matches createPrivacyMask()
-  // behavior when no settings row exists. Do NOT change to false.
+  // Fallback true = "store usernames" = no masking. Matches the column default
+  // when no settings row exists. Do not change to false.
   const mask = createPrivacyMaskSync(privacySettings?.storeUsernames ?? true)
 
   const snapshotByTracker = new Map(latestSnapshots.map((s) => [s.trackerId, s]))
+  const prowlarrByTracker = await loadTrackerProwlarrStates(allTrackers)
+  const held = new Set(allTrackers.flatMap((t) => (t.registrySlug ? [t.registrySlug] : [])))
 
   // SECURITY: Never include encryptedApiToken in response
   // security-audit-ignore: serializeTrackerResponse omits encryptedApiToken by design
   return allTrackers.map((tracker) => {
     const latest = snapshotByTracker.get(tracker.id) ?? null
-    return serializeTrackerResponse(tracker, latest, mask)
+    const prowlarr = prowlarrByTracker.get(tracker.id) ?? null
+    const entry = storedAddressEntry(tracker)
+    const duplicateOf = entry && held.has(entry.slug) ? entry.name : null
+    return serializeTrackerResponse(tracker, latest, mask, prowlarr, duplicateOf)
   })
+}
+
+/**
+ * The tracker an unlinked row's stored address belongs to. The startup backfill
+ * links a row to it unless another row holds its slug, so an unlinked row with
+ * one is a duplicate.
+ */
+function storedAddressEntry(row: { baseUrl: string; registrySlug: string | null }) {
+  return trackerSiteFor(row) ? undefined : registryEntryForStoredUrl(row.baseUrl)
+}
+
+/**
+ * Whether a tracker row, archived or not, already uses `slug`. Add refuses a
+ * held slug, as the startup backfill never hands one out.
+ */
+export async function isRegistrySlugHeld(slug: string): Promise<boolean> {
+  const [row] = await db
+    .select({ id: trackers.id })
+    .from(trackers)
+    .where(eq(trackers.registrySlug, slug))
+    .limit(1)
+  return row !== undefined
 }
 
 // ---------------------------------------------------------------------------
@@ -330,13 +437,15 @@ export async function getTrackerForClient(id: number): Promise<TrackerSummary | 
 
   if (!tracker) return null
 
-  // Fallback true = "store usernames" = no masking. Matches createPrivacyMask()
-  // behavior when no settings row exists. Do NOT change to false.
-  // Why? Because I said so.
+  // Fallback true = "store usernames" = no masking. Matches the column default
+  // when no settings row exists. Do not change to false.
   const mask = createPrivacyMaskSync(privacySettings?.storeUsernames ?? true)
+  const prowlarr = (await loadTrackerProwlarrStates([tracker])).get(tracker.id) ?? null
+  const entry = storedAddressEntry(tracker)
+  const duplicateOf = entry && (await isRegistrySlugHeld(entry.slug)) ? entry.name : null
 
   // security-audit-ignore: serializeTrackerResponse omits encryptedApiToken by design
-  return serializeTrackerResponse(tracker, latest ?? null, mask)
+  return serializeTrackerResponse(tracker, latest ?? null, mask, prowlarr, duplicateOf)
 }
 
 // ---------------------------------------------------------------------------
@@ -370,6 +479,26 @@ export function getSnapshotBucket(days: number): "hour" | "day" | null {
 }
 
 /**
+ * How many days of snapshots actually exist, for sizing the "All" bucket.
+ *
+ * getSnapshotBucket maps 0 to "day", which would collapse a young install to
+ * one point per tracker, so the "All" range passes the stored span instead.
+ *
+ * Returns 1 when nothing is stored, so callers still get a valid bucket.
+ */
+async function storedSpanDays(trackerId?: number): Promise<number> {
+  const [oldest] = await db
+    .select({ polledAt: trackerSnapshots.polledAt })
+    .from(trackerSnapshots)
+    .where(trackerId === undefined ? undefined : eq(trackerSnapshots.trackerId, trackerId))
+    .orderBy(asc(trackerSnapshots.polledAt))
+    .limit(1)
+
+  if (!oldest) return 1
+  return Math.max(1, Math.ceil((Date.now() - oldest.polledAt.getTime()) / (24 * 60 * 60 * 1000)))
+}
+
+/**
  * Fetches snapshots for a tracker, filtered by day range.
  * Pass days=0 for all snapshots. Applies adaptive time-bucketing for
  * longer ranges (hourly for 3-90d, daily for >90d) to bound response size.
@@ -384,7 +513,7 @@ export async function getSnapshotsForTracker(trackerId: number, days: number): P
     conditions.push(gte(trackerSnapshots.polledAt, since))
   }
 
-  const bucket = getSnapshotBucket(safeDays)
+  const bucket = getSnapshotBucket(safeDays === 0 ? await storedSpanDays(trackerId) : safeDays)
   const whereClause = and(...conditions)
 
   const [snapshots, [privacySettings]] = await Promise.all([
@@ -435,7 +564,11 @@ function serializeSnapshot(
     polledAt: s.polledAt.toISOString(),
     uploadedBytes: s.uploadedBytes?.toString() ?? "0",
     downloadedBytes: s.downloadedBytes?.toString() ?? "0",
-    ratio: s.ratio,
+    ratio: s.downloadedBytes === 0n && (s.uploadedBytes ?? 0n) > 0n ? null : s.ratio,
+    // Same predicate tracker-serializer.ts uses for TrackerLatestStats. `ratio`
+    // is null here because JSON cannot carry Infinity, so without this flag the
+    // consumer cannot tell an infinite ratio from a never-measured one.
+    ratioIsInfinite: s.downloadedBytes === 0n && (s.uploadedBytes ?? 0n) > 0n,
     bufferBytes: s.bufferBytes?.toString() ?? "0",
     seedingCount: s.seedingCount,
     leechingCount: s.leechingCount,
@@ -452,7 +585,7 @@ function serializeSnapshot(
 }
 
 /**
- * Fetches bucketed snapshots for ALL trackers in a single query.
+ * Fetches bucketed snapshots for all trackers in a single query.
  * Same bucketing logic as getSnapshotsForTracker but partitioned by tracker_id.
  * Eliminates N+1 queries from the dashboard.
  */
@@ -460,7 +593,7 @@ export type FleetSnapshotMap = Record<string, Snapshot[]>
 
 export async function getFleetSnapshots(days: number): Promise<FleetSnapshotMap> {
   const safeDays = days === 0 ? 0 : Math.min(Math.max(days, 1), SNAPSHOT_QUERY_MAX)
-  const bucket = getSnapshotBucket(safeDays)
+  const bucket = getSnapshotBucket(safeDays === 0 ? await storedSpanDays() : safeDays)
 
   const sinceCondition =
     safeDays > 0
@@ -507,8 +640,31 @@ export async function getFleetSnapshots(days: number): Promise<FleetSnapshotMap>
  */
 export async function getTagGroupsWithMembers(): Promise<TagGroup[]> {
   const [groups, allMembers] = await Promise.all([
-    db.select().from(tagGroupsTable).orderBy(asc(tagGroupsTable.sortOrder), asc(tagGroupsTable.id)),
-    db.select().from(tagGroupMembers).orderBy(asc(tagGroupMembers.sortOrder)),
+    db
+      .select({
+        id: tagGroupsTable.id,
+        name: tagGroupsTable.name,
+        emoji: tagGroupsTable.emoji,
+        chartType: tagGroupsTable.chartType,
+        description: tagGroupsTable.description,
+        sortOrder: tagGroupsTable.sortOrder,
+        countUnmatched: tagGroupsTable.countUnmatched,
+      })
+      .from(tagGroupsTable)
+      .orderBy(asc(tagGroupsTable.sortOrder), asc(tagGroupsTable.id)),
+    // Projected to exactly TagGroupMember, these rows are returned to the client
+    // verbatim below, so a bare select() would leak any column added later.
+    db
+      .select({
+        id: tagGroupMembers.id,
+        groupId: tagGroupMembers.groupId,
+        tag: tagGroupMembers.tag,
+        label: tagGroupMembers.label,
+        color: tagGroupMembers.color,
+        sortOrder: tagGroupMembers.sortOrder,
+      })
+      .from(tagGroupMembers)
+      .orderBy(asc(tagGroupMembers.sortOrder)),
   ])
 
   const membersByGroup = new Map<number, typeof allMembers>()
@@ -569,13 +725,13 @@ export async function getDatabaseSize(): Promise<string> {
 
 /** Returns database size in bytes as a bigint */
 // security-audit-ignore: read-only PostgreSQL system function, no user input
-export async function getDatabaseSizeBytes(): Promise<bigint> {
+async function getDatabaseSizeBytes(): Promise<bigint> {
   const rows = await db.execute(sql`SELECT pg_database_size(current_database()) as size_bytes`)
   const raw = (rows as unknown as Array<{ size_bytes: string }>)[0]?.size_bytes
   return raw ? BigInt(raw) : 0n
 }
 
-/** Record today's database size. Upserts — safe to call multiple times per day. */
+/** Record today's database size. Upserts, safe to call multiple times per day. */
 export async function recordDatabaseSize(): Promise<void> {
   const totalBytes = await getDatabaseSizeBytes()
   const today = localDateStr(new Date())

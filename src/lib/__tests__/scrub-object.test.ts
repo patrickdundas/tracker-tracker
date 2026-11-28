@@ -253,8 +253,8 @@ describe("scrubObject — depth limit", () => {
     const result = scrubObject(deep)
     expect(result).toBeDefined()
 
-    // Navigate 11 levels in — at that point scrubObject returns the node as-is
-    // so the passkey value is NOT [redacted] at depth > 10
+    // Navigate 11 levels in, at that point scrubObject returns the node as-is
+    // so the passkey value is not [redacted] at depth > 10
     let node = result as DeepObj
     for (let i = 0; i < 11; i++) {
       node = node.wrapper as DeepObj
@@ -279,5 +279,49 @@ describe("scrubObject — depth limit", () => {
     }
     // At depth 10 (the 10th recursive call), the key should still be redacted
     expect(node.passkey).toBe("[redacted]")
+  })
+})
+
+describe("scrubObject — tracker secrets seen in real responses", () => {
+  // DigitalCore returns both of these in /api/v1/status and /api/v1/users/:id,
+  // and the debug/raw view renders whatever the adapter fetched.
+  it("redacts irckey, which authenticates the user on the tracker's IRC network", () => {
+    const scrubbed = scrubObject({ irckey: "c31f3c48625f033933dfa976d86e6849" }) as Record<
+      string,
+      unknown
+    >
+    expect(scrubbed.irckey).not.toBe("c31f3c48625f033933dfa976d86e6849")
+  })
+
+  it("redacts email", () => {
+    const scrubbed = scrubObject({ email: "user@example.test" }) as Record<string, unknown>
+    expect(scrubbed.email).not.toBe("user@example.test")
+  })
+
+  it("still redacts passkey", () => {
+    const scrubbed = scrubObject({ passkey: "38cca120bd9fda0955b9e9e4e784fa31" }) as Record<
+      string,
+      unknown
+    >
+    expect(scrubbed.passkey).not.toBe("38cca120bd9fda0955b9e9e4e784fa31")
+  })
+})
+
+describe("scrubObject — both spellings of an API key", () => {
+  it("redacts api_key, which a UNIT3D fork returns at the top level", () => {
+    expect(scrubObject({ api_key: { expires_at: "2027-01-01" } })).toEqual({
+      api_key: "[redacted]",
+    })
+  })
+
+  it("redacts apikey, the spelling Anthelion uses", () => {
+    expect(scrubObject({ apikey: "secret" })).toEqual({ apikey: "[redacted]" })
+  })
+
+  it("redacts them however the tracker cases them", () => {
+    expect(scrubObject({ API_Key: "secret", ApiKey: "secret" })).toEqual({
+      API_Key: "[redacted]",
+      ApiKey: "[redacted]",
+    })
   })
 })

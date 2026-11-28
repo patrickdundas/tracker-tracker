@@ -2,8 +2,12 @@
 "use client"
 
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { H2, H3, Paragraph, Subheader, Subtext } from "@typography"
+import { H2, H3, Paragraph, Subtext } from "@typography"
 import { useCallback, useState } from "react"
+import {
+  SettingsSectionHeading,
+  settingsHeadingId,
+} from "@/components/settings/SettingsSectionHeading"
 import {
   Badge,
   Button,
@@ -23,6 +27,15 @@ import {
 
 import { useActionStatus } from "@/hooks/useActionStatus"
 import { useCrudCard } from "@/hooks/useCrudCard"
+import { DOCS } from "@/lib/constants"
+// Imported from the module rather than the barrel: the barrel pulls in
+// credentials.ts, which is "server-only".
+import {
+  type AuthMethod,
+  type ClientType,
+  clientSupportsApiKey,
+  DEFAULT_CLIENT_PORTS,
+} from "@/lib/download-clients/types"
 import { formatTimeAgo } from "@/lib/formatters"
 import { PORT_MAX, PORT_MIN } from "@/lib/limits"
 import { clientQueryOptions } from "@/lib/query-options"
@@ -32,17 +45,177 @@ import type { SafeDownloadClient } from "@/types/api"
 // Types
 // ---------------------------------------------------------------------------
 
-type ClientType = "qbittorrent" | "deluge" | "transmission" | "rtorrent"
 type DownloadClient = SafeDownloadClient
 
-const EMPTY_TRACKERS: string[] = []
+const BLANK_CREDENTIALS_HINT =
+  'Leave both blank if qBittorrent has "Bypass authentication for clients on localhost" enabled. ' +
+  "qBittorrent must see the connection as coming from loopback, so this does not apply through a " +
+  "container, port forward, or reverse proxy. Also leave both blank behind Qui's client proxy, " +
+  "which answers the qBittorrent login itself."
 
-const CLIENT_TYPE_OPTIONS: { value: ClientType; label: string; disabled?: boolean }[] = [
+const API_KEY_HINT =
+  "Generate one in qBittorrent under Options → Web UI → API keys. Requires qBittorrent 5.2.0 " +
+  "or newer."
+
+const TRANSMISSION_CREDENTIALS_HINT =
+  'Leave both blank if Transmission has "rpc-authentication-required" set to false. Transmission ' +
+  "has no API-key login, so the username and password are the only option."
+
+const URL_PATH_HINTS: Record<ClientType, string> = {
+  qbittorrent:
+    "For a reverse proxy that serves qBittorrent under a path, or Qui's client proxy. Always " +
+    "stored encrypted.",
+  // transport.ts rpcEndpoint: the path takes the place of /transmission.
+  transmission:
+    "Replaces Transmission's default /transmission path, for a custom rpc-url or a reverse " +
+    "proxy. /rpc is added after it. Always stored encrypted.",
+}
+
+const URL_PATH_PLACEHOLDERS: Record<ClientType, string> = {
+  qbittorrent: "/proxy/<client API key>",
+  transmission: "/transmission",
+}
+
+const AUTH_METHOD_OPTIONS: { value: AuthMethod; label: string }[] = [
+  { value: "password", label: "Username & Password" },
+  { value: "apikey", label: "API Key" },
+]
+
+/**
+ * Auth-method picker plus whichever credential fields that method needs.
+ * Shared by the add form and the per-client credential panel so the two cannot
+ * drift; they already disagree on state names, which is enough difference.
+ */
+function CredentialFields({
+  clientType,
+  authMethod,
+  onAuthMethodChange,
+  username,
+  onUsernameChange,
+  password,
+  onPasswordChange,
+  apiKey,
+  onApiKeyChange,
+}: {
+  clientType: ClientType
+  authMethod: AuthMethod
+  onAuthMethodChange: (value: AuthMethod) => void
+  username: string
+  onUsernameChange: (value: string) => void
+  password: string
+  onPasswordChange: (value: string) => void
+  apiKey: string
+  onApiKeyChange: (value: string) => void
+}) {
+  // Hidden rather than shown with one option. Both callers start these types on
+  // "password", so the API-key fields never show for them.
+  const supportsApiKey = clientSupportsApiKey(clientType)
+
+  return (
+    <>
+      {supportsApiKey && (
+        <div className="w-full sm:w-64">
+          <Select
+            label="Auth Method"
+            value={authMethod}
+            onChange={(v) => onAuthMethodChange(v as AuthMethod)}
+            ariaLabel="Authentication method"
+            size="md"
+            options={AUTH_METHOD_OPTIONS}
+          />
+        </div>
+      )}
+      {authMethod === "password" ? (
+        <>
+          <div className="flex flex-col sm:flex-row gap-4">
+            <div className="flex-1">
+              <Input
+                label="Username"
+                value={username}
+                onChange={(e) => onUsernameChange(e.target.value)}
+                placeholder="admin"
+                name="client-username"
+                autoComplete="off"
+                data-1p-ignore
+              />
+            </div>
+            <div className="flex-1">
+              <Input
+                type="password"
+                label="Password"
+                value={password}
+                onChange={(e) => onPasswordChange(e.target.value)}
+                placeholder="••••••••"
+                name="client-password"
+                autoComplete="off"
+                data-1p-ignore
+              />
+            </div>
+          </div>
+          <Subtext>
+            {supportsApiKey ? BLANK_CREDENTIALS_HINT : TRANSMISSION_CREDENTIALS_HINT}
+          </Subtext>
+        </>
+      ) : (
+        <>
+          <Input
+            type="password"
+            label="API Key"
+            value={apiKey}
+            onChange={(e) => onApiKeyChange(e.target.value)}
+            placeholder="••••••••"
+            name="client-api-key"
+            autoComplete="off"
+            data-1p-ignore
+          />
+          <Subtext>{API_KEY_HINT}</Subtext>
+        </>
+      )}
+    </>
+  )
+}
+
+/** The URL path input, shared by both forms for the same reason as CredentialFields. */
+function UrlPathField({
+  clientType,
+  value,
+  onChange,
+}: {
+  clientType: ClientType
+  value: string
+  onChange: (value: string) => void
+}) {
+  return (
+    <>
+      <Input
+        type="password"
+        label="URL Path (optional)"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={URL_PATH_PLACEHOLDERS[clientType]}
+        name="client-url-path"
+        autoComplete="off"
+        data-1p-ignore
+      />
+      <Subtext>{URL_PATH_HINTS[clientType]}</Subtext>
+    </>
+  )
+}
+
+const CLIENT_TYPE_OPTIONS: {
+  value: ClientType | "deluge" | "rtorrent"
+  label: string
+  disabled?: boolean
+}[] = [
   { value: "qbittorrent", label: "qBittorrent" },
   { value: "deluge", label: "Deluge (coming soon)", disabled: true },
-  { value: "transmission", label: "Transmission (coming soon)", disabled: true },
+  { value: "transmission", label: "Transmission" },
   { value: "rtorrent", label: "rTorrent (coming soon)", disabled: true },
 ]
+
+function clientTypeLabel(type: string): string | undefined {
+  return CLIENT_TYPE_OPTIONS.find((o) => o.value === type)?.label
+}
 
 // ---------------------------------------------------------------------------
 // ClientCard
@@ -50,7 +223,6 @@ const CLIENT_TYPE_OPTIONS: { value: ClientType; label: string; disabled?: boolea
 
 interface ClientCardProps {
   client: DownloadClient
-  linkedTrackers: string[]
   onSaved: (id: number, updated: DownloadClient) => void
   onRemove: (id: number) => void
   onSetDefault: (id: number) => void
@@ -59,7 +231,6 @@ interface ClientCardProps {
 /** Fields tracked for dirty detection (excludes transient fields like lastPolledAt). */
 const DRAFT_KEYS: (keyof DownloadClient)[] = [
   "name",
-  "type",
   "enabled",
   "host",
   "port",
@@ -80,7 +251,7 @@ function buildPatch(draft: DownloadClient, saved: DownloadClient): Record<string
   return Object.keys(patch).length > 0 ? patch : null
 }
 
-function ClientCard({ client, linkedTrackers, onSaved, onRemove, onSetDefault }: ClientCardProps) {
+function ClientCard({ client, onSaved, onRemove, onSetDefault }: ClientCardProps) {
   const {
     draft,
     updateDraft,
@@ -104,11 +275,26 @@ function ClientCard({ client, linkedTrackers, onSaved, onRemove, onSetDefault }:
   } = useActionStatus()
   const [tagInput, setTagInput] = useState("")
 
-  // Credential change state — show inputs for new clients (no creds yet) or after "Change"
+  // Credential change state. Show inputs for new clients (no creds yet) or after "Change"
   const [changingCredentials, setChangingCredentials] = useState(!client.hasCredentials)
+  // A restored backup can carry "apikey" on a type without key login, which the
+  // card could then neither show a picker for nor save.
+  const [authMethod, setAuthMethod] = useState<AuthMethod>(
+    client.authMethod === "apikey" && clientSupportsApiKey(client.type) ? "apikey" : "password"
+  )
   const [newUsername, setNewUsername] = useState("")
   const [newPassword, setNewPassword] = useState("")
+  const [newApiKey, setNewApiKey] = useState("")
   const [credError, setCredError] = useState<string | null>(null)
+
+  const [changingUrlPath, setChangingUrlPath] = useState(false)
+  const [newUrlPath, setNewUrlPath] = useState("")
+  const [urlPathError, setUrlPathError] = useState<string | null>(null)
+  const [savingUrlPath, setSavingUrlPath] = useState(false)
+
+  // A blank username/password is a valid localhost-bypass setup, so only the
+  // API-key mode has anything to require.
+  const canSaveCredentials = authMethod === "password" || newApiKey.trim().length > 0
 
   const { data: uptimeData = null } = useQuery({
     queryKey: ["client-uptime", client.id],
@@ -133,25 +319,57 @@ function ClientCard({ client, linkedTrackers, onSaved, onRemove, onSetDefault }:
     })
 
   async function handleSaveCredentials() {
-    if (!newUsername.trim() || !newPassword.trim()) return
+    if (!canSaveCredentials) return
     setCredError(null)
     try {
+      // The mode always travels with its secret. The route rejects one
+      // without the other so a switch can never re-label an old credential.
+      const body =
+        authMethod === "apikey"
+          ? { authMethod, apiKey: newApiKey }
+          : { authMethod, username: newUsername, password: newPassword }
       const res = await fetch(`/api/clients/${client.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username: newUsername, password: newPassword }),
+        body: JSON.stringify(body),
       })
       if (!res.ok) {
         const data = await res.json().catch(() => ({}))
         setCredError(data.error || "Failed to save credentials")
         return
       }
-      onSaved(client.id, { ...client, hasCredentials: true })
+      onSaved(client.id, { ...client, authMethod, hasCredentials: true })
       setChangingCredentials(false)
       setNewUsername("")
       setNewPassword("")
+      setNewApiKey("")
     } catch {
-      setCredError("Network error — could not save credentials")
+      setCredError("Network error. Could not save credentials")
+    }
+  }
+
+  /** Saves a new path, or clears the saved one when given "". */
+  async function saveUrlPath(urlPath: string) {
+    setUrlPathError(null)
+    setSavingUrlPath(true)
+    try {
+      const res = await fetch(`/api/clients/${client.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ urlPath }),
+      })
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}))
+        setUrlPathError(data.error || "Failed to save URL path")
+        return
+      }
+      onSaved(client.id, { ...client, hasUrlPath: urlPath.length > 0 })
+      setChangingUrlPath(false)
+      setNewUrlPath("")
+    } catch {
+      setUrlPathError("Network error. Could not save URL path")
+    } finally {
+      setSavingUrlPath(false)
     }
   }
 
@@ -181,6 +399,7 @@ function ClientCard({ client, linkedTrackers, onSaved, onRemove, onSetDefault }:
             {client.errorSince && (
               <span className="text-3xs font-mono text-danger">
                 Down since {formatTimeAgo(client.errorSince)}
+                {client.lastError && `: ${client.lastError}`}
               </span>
             )}
             {client.lastError && !client.errorSince && (
@@ -189,7 +408,7 @@ function ClientCard({ client, linkedTrackers, onSaved, onRemove, onSetDefault }:
           </div>
         </div>
       }
-      trailing={CLIENT_TYPE_OPTIONS.find((o) => o.value === client.type)?.label}
+      trailing={clientTypeLabel(client.type)}
       subheader={
         uptimeData ? (
           <div className="px-5 pb-3">
@@ -198,24 +417,14 @@ function ClientCard({ client, linkedTrackers, onSaved, onRemove, onSetDefault }:
         ) : undefined
       }
     >
-      {/* Row 1: Name + Type + Enabled */}
+      {/* Row 1: Name. The type is fixed at creation and shows in the header. */}
       <div className="form-responsive-row pt-5">
         <div className="flex-1">
           <Input
             label="Name"
             value={draft.name}
             onChange={(e) => updateDraft({ name: e.target.value })}
-            placeholder="My qBittorrent"
-          />
-        </div>
-        <div className="w-full sm:w-40">
-          <Select
-            label="Type"
-            value={draft.type}
-            onChange={(v) => updateDraft({ type: v as ClientType })}
-            ariaLabel="Client type"
-            size="md"
-            options={CLIENT_TYPE_OPTIONS}
+            placeholder={`My ${clientTypeLabel(client.type) ?? "client"}`}
           />
         </div>
       </div>
@@ -252,7 +461,7 @@ function ClientCard({ client, linkedTrackers, onSaved, onRemove, onSetDefault }:
         label="Use SSL"
         checked={draft.useSsl}
         onChange={(v) => updateDraft({ useSsl: v })}
-        description={`Connect via ${draft.useSsl ? "https" : "http"}://${draft.host}:${draft.port}`}
+        description={`Connect via ${draft.useSsl ? "https" : "http"}://${draft.host}:${draft.port}${client.hasUrlPath ? "/•••" : ""}`}
       />
 
       {draft.useSsl && draft.port === 80 && (
@@ -275,37 +484,23 @@ function ClientCard({ client, linkedTrackers, onSaved, onRemove, onSetDefault }:
         <H2 className="uppercase tracking-wider">Credentials</H2>
         {changingCredentials ? (
           <div className="flex flex-col gap-3">
-            <div className="flex flex-col sm:flex-row gap-4">
-              <div className="flex-1">
-                <Input
-                  label="Username"
-                  value={newUsername}
-                  onChange={(e) => setNewUsername(e.target.value)}
-                  placeholder="admin"
-                  name="client-username"
-                  autoComplete="off"
-                  data-1p-ignore
-                />
-              </div>
-              <div className="flex-1">
-                <Input
-                  type="password"
-                  label="Password"
-                  value={newPassword}
-                  onChange={(e) => setNewPassword(e.target.value)}
-                  placeholder="••••••••"
-                  name="client-password"
-                  autoComplete="off"
-                  data-1p-ignore
-                />
-              </div>
-            </div>
+            <CredentialFields
+              clientType={client.type as ClientType}
+              authMethod={authMethod}
+              onAuthMethodChange={setAuthMethod}
+              username={newUsername}
+              onUsernameChange={setNewUsername}
+              password={newPassword}
+              onPasswordChange={setNewPassword}
+              apiKey={newApiKey}
+              onApiKeyChange={setNewApiKey}
+            />
             <div className="flex items-center gap-2">
               <Button
                 size="sm"
                 variant="primary"
                 onClick={handleSaveCredentials}
-                disabled={!newUsername.trim() || !newPassword.trim()}
+                disabled={!canSaveCredentials}
                 text="Save Credentials"
               />
               {client.hasCredentials && (
@@ -313,8 +508,10 @@ function ClientCard({ client, linkedTrackers, onSaved, onRemove, onSetDefault }:
                   type="button"
                   onClick={() => {
                     setChangingCredentials(false)
+                    setAuthMethod(client.authMethod === "apikey" ? "apikey" : "password")
                     setNewUsername("")
                     setNewPassword("")
+                    setNewApiKey("")
                     setCredError(null)
                   }}
                   className="ghost-link"
@@ -328,6 +525,70 @@ function ClientCard({ client, linkedTrackers, onSaved, onRemove, onSetDefault }:
         ) : (
           <MaskedSecret onChangeClick={() => setChangingCredentials(true)} />
         )}
+      </div>
+
+      <div className="border-t border-border" />
+
+      {/* URL path. Closed until asked for, so a card without a path carries no
+          empty password field. The field has its own label, so the heading
+          titles only the closed states. */}
+      <div className="flex flex-col gap-2">
+        {changingUrlPath ? (
+          <div className="flex flex-col gap-3">
+            <UrlPathField
+              clientType={client.type as ClientType}
+              value={newUrlPath}
+              onChange={setNewUrlPath}
+            />
+            <div className="flex items-center gap-2">
+              {/* Saving a blank would clear the saved path, which only Remove does. */}
+              <Button
+                size="sm"
+                variant="primary"
+                onClick={() => saveUrlPath(newUrlPath.trim())}
+                disabled={!newUrlPath.trim() || savingUrlPath}
+                text={savingUrlPath ? "Saving…" : "Save Path"}
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  setChangingUrlPath(false)
+                  setNewUrlPath("")
+                  setUrlPathError(null)
+                }}
+                className="ghost-link"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        ) : (
+          <>
+            <H2 className="uppercase tracking-wider">URL Path</H2>
+            {client.hasUrlPath ? (
+              <div className="flex items-center gap-2">
+                <MaskedSecret onChangeClick={() => setChangingUrlPath(true)} />
+                <ConfirmRemove
+                  onConfirm={() => saveUrlPath("")}
+                  variant="ghost"
+                  busy={savingUrlPath}
+                  busyLabel="Removing…"
+                />
+              </div>
+            ) : (
+              <div className="flex items-center gap-2">
+                <Subtext>Not set</Subtext>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setChangingUrlPath(true)}
+                  text="Add"
+                />
+              </div>
+            )}
+          </>
+        )}
+        <Notice message={urlPathError} />
       </div>
 
       <div className="border-t border-border" />
@@ -420,25 +681,6 @@ function ClientCard({ client, linkedTrackers, onSaved, onRemove, onSetDefault }:
         </Subtext>
       </div>
 
-      {/* Linked trackers */}
-      {linkedTrackers.length > 0 && (
-        <div className="flex items-center gap-2">
-          <Subheader className="uppercase tracking-wider shrink-0">Linked Trackers</Subheader>
-          <div className="flex gap-2 flex-wrap">
-            {linkedTrackers.map((name) => (
-              <Badge key={name} variant="default">
-                {name}
-              </Badge>
-            ))}
-          </div>
-        </div>
-      )}
-
-      <Subtext>
-        Trackers are linked to this client via their qBittorrent Tag field in individual tracker
-        settings.
-      </Subtext>
-
       <SaveDiscardBar
         dirty={dirty}
         saving={saving}
@@ -458,11 +700,11 @@ function ClientCard({ client, linkedTrackers, onSaved, onRemove, onSetDefault }:
           disabled={connectionStatus === "pending"}
         >
           {connectionStatus === "pending"
-            ? "Testing..."
+            ? "Testing…"
             : connectionStatus === "success"
               ? "Connected"
               : connectionStatus === "failed"
-                ? "Failed — Retry"
+                ? "Failed. Retry"
                 : "Test Connection"}
         </Button>
 
@@ -501,29 +743,50 @@ function AddClientForm({
   isFirst: boolean
 }) {
   const [name, setName] = useState("New Client")
+  const [type, setType] = useState<ClientType>("qbittorrent")
   const [host, setHost] = useState("localhost")
-  const [port, setPort] = useState(8080)
+  const [port, setPort] = useState(DEFAULT_CLIENT_PORTS.qbittorrent)
+  const [authMethod, setAuthMethod] = useState<AuthMethod>("password")
   const [username, setUsername] = useState("")
   const [password, setPassword] = useState("")
+  const [apiKey, setApiKey] = useState("")
+  const [urlPath, setUrlPath] = useState("")
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
 
-  const canSubmit = name.trim() && host.trim() && username.trim() && password.trim()
+  // Username/password are intentionally not required, because qBittorrent accepts
+  // blank ones when localhost auth bypass is on. An API key has no such
+  // fallback, so it is the one credential the form insists on. Mirrors
+  // POST /api/clients.
+  const canSubmit =
+    name.trim() && host.trim() && (authMethod === "password" || apiKey.trim().length > 0)
+
+  function handleTypeChange(next: ClientType) {
+    // The port follows the type until the user edits it, as in ProxySection.
+    if (port === DEFAULT_CLIENT_PORTS[type]) setPort(DEFAULT_CLIENT_PORTS[next])
+    if (!clientSupportsApiKey(next)) setAuthMethod("password")
+    setType(next)
+  }
 
   async function handleSubmit() {
     if (!canSubmit) return
     setSaving(true)
     setError(null)
     try {
+      const credentials =
+        authMethod === "apikey"
+          ? { authMethod, apiKey: apiKey.trim() }
+          : { authMethod, username: username.trim(), password }
       const res = await fetch("/api/clients", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           name: name.trim(),
+          type,
           host: host.trim(),
           port,
-          username: username.trim(),
-          password,
+          ...credentials,
+          urlPath: urlPath.trim(),
           isDefault: isFirst,
         }),
       })
@@ -549,53 +812,50 @@ function AddClientForm({
             label="Name"
             value={name}
             onChange={(e) => setName(e.target.value)}
-            placeholder="My qBittorrent"
+            placeholder={`My ${clientTypeLabel(type)}`}
           />
         </div>
-        <div className="flex flex-row gap-4 items-end">
-          <div className="flex-1 sm:flex-none sm:w-40">
-            <Input
-              label="Host"
-              value={host}
-              onChange={(e) => setHost(e.target.value)}
-              placeholder="localhost"
-            />
-          </div>
-          <NumberInput label="Port" value={port} onChange={setPort} min={PORT_MIN} max={PORT_MAX} />
-        </div>
-      </div>
-      <div className="flex flex-col sm:flex-row gap-4">
-        <div className="flex-1">
-          <Input
-            label="Username"
-            value={username}
-            onChange={(e) => setUsername(e.target.value)}
-            placeholder="admin"
-            name="client-username"
-            autoComplete="off"
-            data-1p-ignore
-          />
-        </div>
-        <div className="flex-1">
-          <Input
-            type="password"
-            label="Password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            placeholder="••••••••"
-            name="client-password"
-            autoComplete="off"
-            data-1p-ignore
+        <div className="w-full sm:w-40">
+          <Select
+            label="Type"
+            value={type}
+            onChange={(v) => handleTypeChange(v as ClientType)}
+            ariaLabel="Client type"
+            size="md"
+            options={CLIENT_TYPE_OPTIONS}
           />
         </div>
       </div>
+      <div className="form-responsive-row">
+        <div className="flex-1">
+          <Input
+            label="Host"
+            value={host}
+            onChange={(e) => setHost(e.target.value)}
+            placeholder="localhost"
+          />
+        </div>
+        <NumberInput label="Port" value={port} onChange={setPort} min={PORT_MIN} max={PORT_MAX} />
+      </div>
+      <CredentialFields
+        clientType={type}
+        authMethod={authMethod}
+        onAuthMethodChange={setAuthMethod}
+        username={username}
+        onUsernameChange={setUsername}
+        password={password}
+        onPasswordChange={setPassword}
+        apiKey={apiKey}
+        onApiKeyChange={setApiKey}
+      />
+      <UrlPathField clientType={type} value={urlPath} onChange={setUrlPath} />
       <Notice message={error} />
       <div className="flex items-center gap-3">
         <Button
           size="sm"
           onClick={handleSubmit}
           disabled={!canSubmit || saving}
-          text={saving ? "Creating..." : "Create Client"}
+          text={saving ? "Creating…" : "Create Client"}
         />
         <Button size="sm" variant="ghost" onClick={onCancel} text="Cancel" />
       </div>
@@ -654,7 +914,16 @@ function DownloadClients() {
   }
 
   return (
-    <div className="flex flex-col gap-6">
+    <section
+      aria-labelledby={settingsHeadingId("download-clients")}
+      className="flex flex-col gap-6"
+    >
+      <SettingsSectionHeading
+        id="download-clients"
+        title="Download Clients"
+        tooltip="Connect qBittorrent or Transmission to see your torrents per tracker."
+        docs={DOCS.DOWNLOAD_CLIENTS}
+      />
       {clients.length === 0 && !showAddForm ? (
         <Card elevation="raised" className="flex flex-col items-center gap-4 py-10">
           <span className="text-2xl" aria-hidden="true">
@@ -675,7 +944,6 @@ function DownloadClients() {
             <ClientCard
               key={client.id}
               client={client}
-              linkedTrackers={EMPTY_TRACKERS}
               onSaved={handleSaved}
               onRemove={handleRemove}
               onSetDefault={handleSetDefault}
@@ -701,7 +969,7 @@ function DownloadClients() {
           )}
         </>
       )}
-    </div>
+    </section>
   )
 }
 

@@ -3,7 +3,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 // ---------------------------------------------------------------------------
-// Mocks — must appear before any real module imports
+// Mocks, must appear before any real module imports
 // ---------------------------------------------------------------------------
 
 vi.mock("@/lib/db", () => ({
@@ -16,11 +16,16 @@ vi.mock("@/lib/db", () => ({
 }))
 
 vi.mock("@/lib/db/schema", () => ({
+  appCoverageGaps: {},
+  trackerOutages: {},
+  // appLiveness is absent on purpose. See the exclusion test below.
   appSettings: {},
   trackers: {},
   trackerSnapshots: {},
   trackerRoles: {},
   downloadClients: {},
+  prowlarrIndexers: {},
+  prowlarrInstances: {},
   tagGroups: {},
   tagGroupMembers: {},
   clientSnapshots: {},
@@ -31,6 +36,7 @@ vi.mock("@/lib/db/schema", () => ({
 }))
 
 import {
+  BACKUP_CLIENT_COLUMNS,
   CURRENT_BACKUP_VERSION,
   decryptBackupPayload,
   encryptBackupPayload,
@@ -208,6 +214,32 @@ describe("validateBackupJson", () => {
     expect(() => validateBackupJson(p)).toThrow("must not target localhost")
   })
 
+  it("rejects a tracker whose platformType is not a supported platform", () => {
+    const p = validPayload()
+    ;(p.trackers[0] as Record<string, unknown>).platformType = "torrentz"
+    expect(() => validateBackupJson(p)).toThrow(
+      "Backup validation: trackers[0].platformType must be one of: unit3d, gazelle"
+    )
+  })
+
+  it("rejects a tracker whose apiPath is not a string", () => {
+    const p = validPayload()
+    ;(p.trackers[0] as Record<string, unknown>).apiPath = null
+    expect(() => validateBackupJson(p)).toThrow("trackers[0].apiPath must be a string")
+  })
+
+  // The column defaults apply to a row without them, and old BTN rows hold an
+  // absolute API URL that the restore replaces rather than refuses.
+  it("accepts a tracker with no platformType or apiPath, or an absolute apiPath", () => {
+    const p = validPayload()
+    const tracker = p.trackers[0] as Record<string, unknown>
+    delete tracker.platformType
+    delete tracker.apiPath
+    expect(() => validateBackupJson(p)).not.toThrow()
+    tracker.apiPath = "https://api.broadcasthe.net/"
+    expect(() => validateBackupJson(p)).not.toThrow()
+  })
+
   it("accepts tracker with empty API token (post-restore backups)", () => {
     const p = validPayload()
     ;(p.trackers[0] as Record<string, unknown>).encryptedApiToken = ""
@@ -232,10 +264,86 @@ describe("validateBackupJson", () => {
     expect(() => validateBackupJson(p)).toThrow("trackerSnapshots[0].uploadedBytes")
   })
 
+  // The restore turns each into BigInt inside its transaction, after the wipe has begun.
+  const BIGINT_FIELDS: [string, string][] = [
+    ["trackerSnapshots", "uploadedBytes"],
+    ["trackerSnapshots", "downloadedBytes"],
+    ["trackerSnapshots", "bufferBytes"],
+    ["clientSnapshots", "uploadSpeedBytes"],
+    ["clientSnapshots", "downloadSpeedBytes"],
+  ]
+
+  function withBigInt(table: string, field: string, value: unknown) {
+    const p = validPayload() as unknown as Record<string, unknown>
+    p.clientSnapshots = [{ id: 1, clientId: 1, polledAt: "2026-01-01T00:00:00.000Z" }]
+    ;(p[table] as Record<string, unknown>[])[0][field] = value
+    return p
+  }
+
+  it.each(
+    BIGINT_FIELDS.flatMap(([table, field]): [string, string, string][] => [
+      [table, field, ""],
+      [table, field, "1.5"],
+      [table, field, "0x10"],
+      [table, field, " 5"],
+      [table, field, "9223372036854775808"],
+    ])
+  )("rejects %s %s set to %j", (table, field, value) => {
+    expect(() => validateBackupJson(withBigInt(table, field, value))).toThrow(
+      `Backup validation: ${table}[0].${field} must be a valid whole number`
+    )
+  })
+
+  it.each(
+    BIGINT_FIELDS.flatMap(([table, field]): [string, string, string][] => [
+      [table, field, "0"],
+      [table, field, "-536870912"],
+      [table, field, "9223372036854775807"],
+    ])
+  )("accepts %s %s set to %j", (table, field, value) => {
+    expect(() => validateBackupJson(withBigInt(table, field, value))).not.toThrow()
+  })
+
+  it.each([
+    ["trackerSnapshots", "bufferBytes"],
+    ["clientSnapshots", "uploadSpeedBytes"],
+    ["clientSnapshots", "downloadSpeedBytes"],
+  ])("accepts %s %s left null", (table, field) => {
+    expect(() => validateBackupJson(withBigInt(table, field, null))).not.toThrow()
+  })
+
   it("rejects invalid snapshot polledAt", () => {
     const p = validPayload()
     ;(p.trackerSnapshots[0] as Record<string, unknown>).polledAt = "invalid"
     expect(() => validateBackupJson(p)).toThrow("trackerSnapshots[0].polledAt")
+  })
+
+  // The pattern alone passes both, and the insert throws on the Invalid Date they make.
+  it.each([
+    ["month 13", "2026-13-01T00:00:00.000Z"],
+    ["hour 25", "2026-03-09T25:00:00.000Z"],
+  ])("rejects a snapshot polledAt with %s", (_case, polledAt) => {
+    const p = validPayload()
+    ;(p.trackerSnapshots[0] as Record<string, unknown>).polledAt = polledAt
+    expect(() => validateBackupJson(p)).toThrow(
+      "trackerSnapshots[0].polledAt must be a valid ISO 8601 string"
+    )
+  })
+
+  // NaN fails every comparison, so the inversion check alone passes this.
+  it("rejects an outage that starts in month 13", () => {
+    const p = validPayload() as Record<string, unknown>
+    p.trackerOutages = [
+      {
+        trackerId: 1,
+        startedAt: "2026-13-01T00:00:00.000Z",
+        endedAt: "2026-03-09T00:00:00.000Z",
+        reason: "poll",
+      },
+    ]
+    expect(() => validateBackupJson(p)).toThrow(
+      "trackerOutages[0].startedAt must be a valid ISO 8601 string"
+    )
   })
 
   it("rejects download client with port out of range", () => {
@@ -252,10 +360,210 @@ describe("validateBackupJson", () => {
     expect(() => validateBackupJson(p)).toThrow("downloadClients[0].port")
   })
 
+  // Passes every client check. No authMethod, like a backup from before API-key auth.
+  const validClient = () => ({
+    id: 1,
+    host: "192.168.1.1",
+    port: 8080,
+    type: "qbittorrent",
+    encryptedUsername: "enc",
+    encryptedPassword: "enc",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-03-09T00:00:00.000Z",
+  })
+
+  // The client routes refuse these, so a restore must not store them either.
+  it.each([
+    ["an unknown type", { type: "deluge" }, "type must be one of"],
+    ["no type", { type: undefined }, "type must be a string"],
+    ["a numeric type", { type: 1 }, "type must be a string"],
+    ["an unknown authMethod", { authMethod: "token" }, "authMethod must be one of"],
+    [
+      "an API key on Transmission",
+      { type: "transmission", authMethod: "apikey" },
+      "authMethod apikey is not supported for transmission",
+    ],
+  ])("rejects a download client with %s", (_case, fields, message) => {
+    const p = validPayload() as unknown as Record<string, unknown>
+    p.downloadClients = [{ ...validClient(), ...fields }]
+    expect(() => validateBackupJson(p)).toThrow(`downloadClients[0].${message}`)
+  })
+
+  it("accepts a download client without authMethod", () => {
+    const p = validPayload() as unknown as Record<string, unknown>
+    p.downloadClients = [validClient()]
+    expect(() => validateBackupJson(p)).not.toThrow()
+  })
+
+  it("accepts an API key on a qBittorrent client", () => {
+    const p = validPayload() as unknown as Record<string, unknown>
+    p.downloadClients = [{ ...validClient(), authMethod: "apikey" }]
+    expect(() => validateBackupJson(p)).not.toThrow()
+  })
+
+  // The Prowlarr routes refuse these, so a restore must not store them either.
+  it.each([
+    "http://user:secret@prowlarr.test:9696",
+    "http://prowlarr.test:9696/?apikey=secret",
+    "http://prowlarr.test:9696/?",
+    "http://prowlarr.test:9696/#",
+    "ftp://prowlarr.test",
+  ])("rejects a Prowlarr instance with the URL %s", (url) => {
+    const p = validPayload() as unknown as Record<string, unknown>
+    p.prowlarrInstances = [{ id: 1, name: "Home", url, encryptedApiKey: null }]
+    expect(() => validateBackupJson(p)).toThrow("prowlarrInstances[0].url")
+  })
+
+  it("accepts a Prowlarr instance on a private host", () => {
+    const p = validPayload() as unknown as Record<string, unknown>
+    p.prowlarrInstances = [
+      {
+        id: 1,
+        name: "Home",
+        url: "http://192.168.1.10:9696",
+        encryptedApiKey: null,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-03-09T00:00:00.000Z",
+      },
+    ]
+    expect(() => validateBackupJson(p)).not.toThrow()
+  })
+
   it("rejects tagGroupMember without groupId", () => {
     const p = validPayload() as unknown as Record<string, unknown>
     p.tagGroupMembers = [{ tag: "test", label: "Test" }]
     expect(() => validateBackupJson(p)).toThrow("tagGroupMembers[0].groupId")
+  })
+
+  // One row in every table whose dates the restore writes back, dated as an export dates it.
+  function datedPayload(): Record<string, unknown> {
+    const p = validPayload() as unknown as Record<string, unknown>
+    const stamp = "2026-01-01T00:00:00.000Z"
+    Object.assign((p.trackers as Record<string, unknown>[])[0], {
+      userPausedAt: stamp,
+      avatarCachedAt: stamp,
+      joinedAt: "2020-01-01",
+      lastAccessAt: "2026-02-28",
+    })
+    Object.assign(p.settings as Record<string, unknown>, { retentionPromptedAt: stamp })
+    p.trackerRoles = [{ id: 1, trackerId: 1, roleName: "User", achievedAt: stamp, notes: null }]
+    p.downloadClients = [validClient()]
+    p.tagGroups = [{ id: 1, name: "Movies", createdAt: stamp, updatedAt: stamp }]
+    p.clientSnapshots = [{ id: 1, clientId: 1, polledAt: stamp }]
+    p.notificationTargets = [
+      {
+        id: 1,
+        name: "Discord",
+        type: "discord",
+        encryptedConfig: "enc",
+        createdAt: stamp,
+        updatedAt: stamp,
+      },
+    ]
+    p.prowlarrInstances = [
+      {
+        id: 1,
+        name: "Home",
+        url: "http://192.168.1.10:9696",
+        encryptedApiKey: null,
+        createdAt: stamp,
+        updatedAt: stamp,
+      },
+    ]
+    return p
+  }
+
+  // Sets `field` on settings or on the first row of `table`, and returns its label.
+  function setDate(p: Record<string, unknown>, table: string, field: string, value: unknown) {
+    if (table === "settings") {
+      ;(p.settings as Record<string, unknown>)[field] = value
+      return `settings.${field}`
+    }
+    ;(p[table] as Record<string, unknown>[])[0][field] = value
+    return `${table}[0].${field}`
+  }
+
+  const REQUIRED_DATES: [string, string][] = [
+    ["trackers", "createdAt"],
+    ["trackers", "updatedAt"],
+    ["trackerRoles", "achievedAt"],
+    ["downloadClients", "createdAt"],
+    ["downloadClients", "updatedAt"],
+    ["tagGroups", "createdAt"],
+    ["tagGroups", "updatedAt"],
+    ["clientSnapshots", "polledAt"],
+    ["notificationTargets", "createdAt"],
+    ["notificationTargets", "updatedAt"],
+    ["prowlarrInstances", "createdAt"],
+    ["prowlarrInstances", "updatedAt"],
+  ]
+  const NULLABLE_DATES: [string, string][] = [
+    ["trackers", "userPausedAt"],
+    ["trackers", "avatarCachedAt"],
+    ["settings", "retentionPromptedAt"],
+  ]
+  const CALENDAR_DATES: [string, string][] = [
+    ["trackers", "joinedAt"],
+    ["trackers", "lastAccessAt"],
+  ]
+
+  it("accepts a row in every dated table", () => {
+    expect(() => validateBackupJson(datedPayload())).not.toThrow()
+  })
+
+  it.each(
+    REQUIRED_DATES.flatMap(([table, field]): [string, string, unknown, string][] => [
+      [table, field, undefined, "must be a string"],
+      [table, field, "not-a-date", "must be a valid ISO 8601 string"],
+      [table, field, "2026-02-30T00:00:00.000Z", "must be a valid ISO 8601 string"],
+    ])
+  )("rejects %s %s set to %s", (table, field, value, message) => {
+    const p = datedPayload()
+    const label = setDate(p, table, field, value)
+    expect(() => validateBackupJson(p)).toThrow(`Backup validation: ${label} ${message}`)
+  })
+
+  it.each(
+    [...NULLABLE_DATES, ...CALENDAR_DATES].flatMap(
+      ([table, field]): [string, string, unknown][] => [
+        [table, field, null],
+        [table, field, undefined],
+      ]
+    )
+  )("accepts %s %s set to %s", (table, field, value) => {
+    const p = datedPayload()
+    setDate(p, table, field, value)
+    expect(() => validateBackupJson(p)).not.toThrow()
+  })
+
+  it.each(
+    NULLABLE_DATES.flatMap(([table, field]): [string, string, string][] => [
+      [table, field, ""],
+      [table, field, "2026-02-30T00:00:00.000Z"],
+      [table, field, "not-a-date"],
+    ])
+  )("rejects %s %s set to %j", (table, field, value) => {
+    const p = datedPayload()
+    const label = setDate(p, table, field, value)
+    expect(() => validateBackupJson(p)).toThrow(
+      `Backup validation: ${label} must be a valid ISO 8601 string`
+    )
+  })
+
+  // Postgres refuses each of these as a date, which would fail the restore's transaction.
+  it.each(
+    CALENDAR_DATES.flatMap(([table, field]): [string, string, string][] => [
+      [table, field, "2024-02-30"],
+      [table, field, "2024-13-01"],
+      [table, field, ""],
+      [table, field, "not-a-date"],
+    ])
+  )("rejects %s %s set to %j", (table, field, value) => {
+    const p = datedPayload()
+    const label = setDate(p, table, field, value)
+    expect(() => validateBackupJson(p)).toThrow(
+      `Backup validation: ${label} must be a valid YYYY-MM-DD date`
+    )
   })
 })
 
@@ -349,7 +657,7 @@ describe("Backup security invariants", () => {
 })
 
 // ---------------------------------------------------------------------------
-// generateBackupPayload — sensitive field exclusion
+// generateBackupPayload, sensitive field exclusion
 //
 // These tests call the real generateBackupPayload() with a mocked DB that
 // returns a realistic appSettings row including the three sensitive fields
@@ -432,7 +740,7 @@ describe("generateBackupPayload sensitive field exclusion", () => {
 
   it("does NOT include id or createdAt in backup settings output", async () => {
     const payload = await generateBackupPayload()
-    // id and createdAt are also stripped — verify defensively
+    // id and createdAt are also stripped, verify defensively
     expect(payload.settings).not.toHaveProperty("id")
     expect(payload.settings).not.toHaveProperty("createdAt")
   })
@@ -457,5 +765,120 @@ describe("generateBackupPayload sensitive field exclusion", () => {
     expect(serialized).not.toContain("argon2id")
     // Scheduler key must not leak in any form
     expect(serialized).not.toContain("base64-encrypted-scheduler-key-value")
+  })
+})
+
+// ---------------------------------------------------------------------------
+// app_liveness must never ride along in a backup
+//
+// It is one mutable row meaning "the live process was here at this instant".
+// Restoring a months-old lastSeenAt would make the next touchAppLiveness()
+// measure the distance to now and write a single enormous fabricated outage
+// across every chart, an explanation for downtime that never happened.
+//
+// The guarantee is structural (generateBackupPayload enumerates its tables by
+// hand), but "structural" is exactly what a future contributor changes while
+// tidying up, so it is pinned here too.
+// ---------------------------------------------------------------------------
+
+describe("app liveness ledger exclusion", () => {
+  function emptySelectMock() {
+    const chain = {
+      from: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockResolvedValue([]),
+      orderBy: vi.fn().mockResolvedValue([]),
+      where: vi.fn().mockReturnThis(),
+    }
+    return vi.fn().mockImplementation(() => chain)
+  }
+
+  beforeEach(() => {
+    vi.mocked(db.select).mockImplementation(emptySelectMock())
+  })
+
+  it("does NOT carry app_liveness", async () => {
+    const payload = await generateBackupPayload()
+    expect(payload).not.toHaveProperty("appLiveness")
+    expect(JSON.stringify(payload)).not.toContain("lastSeenAt")
+    expect(payload.manifest.counts).not.toHaveProperty("appLiveness")
+  })
+
+  it("DOES carry app_coverage_gaps — the snapshots it explains are restored too", async () => {
+    const payload = await generateBackupPayload()
+    expect(payload).toHaveProperty("appCoverageGaps")
+    expect(payload.manifest.counts).toHaveProperty("appCoverageGaps")
+  })
+
+  it("DOES carry tracker_outages, for exactly the same reason", async () => {
+    // tracker_outages FKs to trackers with ON DELETE CASCADE, so a restore wipes
+    // it and re-inserts the snapshots it explained. Omitting it from the backup
+    // hands back the flat stretches with every explanation gone, permanently,
+    // because the rows are not recoverable from anywhere else.
+    const payload = await generateBackupPayload()
+    expect(payload).toHaveProperty("trackerOutages")
+    expect(payload.manifest.counts).toHaveProperty("trackerOutages")
+  })
+})
+
+describe("appCoverageGaps validation", () => {
+  it("accepts a payload without the field (older backups)", () => {
+    const payload = validPayload()
+    expect(() => validateBackupJson(payload)).not.toThrow()
+  })
+
+  it("rejects a gap whose end precedes its start", () => {
+    const payload = validPayload() as Record<string, unknown>
+    payload.appCoverageGaps = [
+      {
+        startedAt: "2026-08-01T12:00:00.000Z",
+        endedAt: "2026-08-01T11:00:00.000Z",
+        reason: "unclean",
+      },
+    ]
+    expect(() => validateBackupJson(payload)).toThrow(/endedAt must not precede startedAt/)
+  })
+
+  it("rejects a gap with a non-ISO timestamp", () => {
+    const payload = validPayload() as Record<string, unknown>
+    payload.appCoverageGaps = [{ startedAt: "yesterday", endedAt: "today", reason: "unclean" }]
+    expect(() => validateBackupJson(payload)).toThrow(/ISO 8601/)
+  })
+
+  it("accepts a well-formed gap", () => {
+    const payload = validPayload() as Record<string, unknown>
+    payload.appCoverageGaps = [
+      {
+        startedAt: "2026-08-01T11:00:00.000Z",
+        endedAt: "2026-08-01T12:00:00.000Z",
+        reason: "shutdown",
+      },
+    ]
+    expect(() => validateBackupJson(payload)).not.toThrow()
+  })
+})
+
+describe("BACKUP_CLIENT_COLUMNS", () => {
+  // A credential column missing from the backup projection is not a type
+  // error, the payload type is inferred from whatever the projection happens
+  // to contain. It surfaces much later, as a restore that quietly comes back
+  // without that credential. So assert the columns by name.
+  it("carries every credential column a client can authenticate with", () => {
+    const keys = Object.keys(BACKUP_CLIENT_COLUMNS)
+    for (const key of [
+      "authMethod",
+      "encryptedUsername",
+      "encryptedPassword",
+      "encryptedApiKey",
+      "encryptedUrlPath",
+    ]) {
+      expect(keys).toContain(key)
+    }
+  })
+
+  it("excludes the cached-torrent blobs and transient scheduler state", () => {
+    const keys = Object.keys(BACKUP_CLIENT_COLUMNS)
+    for (const key of ["cachedTorrents", "cachedTorrentsAt", "lastPolledAt", "lastError"]) {
+      expect(keys).not.toContain(key)
+    }
   })
 })

@@ -1,65 +1,54 @@
 // src/app/api/trackers/test-connection/route.ts
 import { NextResponse } from "next/server"
-import {
-  buildFetchOptions,
-  DEFAULT_API_PATHS,
-  getAdapter,
-  VALID_PLATFORM_TYPES,
-} from "@/lib/adapters"
+import { trackerSiteFor } from "@/data/tracker-registry"
 import {
   authenticate,
   decodeKey,
   parseJsonBody,
-  validateHttpUrl,
+  refuseIfOutboundDisabled,
   validateMaxLength,
 } from "@/lib/api-helpers"
+import { maxTokenLengthFor } from "@/lib/credential-forms"
 import { db } from "@/lib/db"
 import { appSettings } from "@/lib/db/schema"
 import { sanitizeNetworkError } from "@/lib/error-utils"
-import {
-  AVISTAZ_TOKEN_MAX,
-  LONG_STRING_MAX,
-  TRACKER_TOKEN_MAX,
-  TRACKER_URL_MAX,
-} from "@/lib/limits"
 import { log } from "@/lib/logger"
+import { buildFetchOptions, getAdapter } from "@/lib/tracker-platforms"
+import { TRACKER_DEFUNCT_ERROR, TRACKER_UNLINKED_ERROR } from "@/lib/tracker-status"
 import { buildProxyAgentFromSettings } from "@/lib/tunnel"
 
 export async function POST(request: Request) {
   const auth = await authenticate()
   if (auth instanceof NextResponse) return auth
+  const refusal = refuseIfOutboundDisabled()
+  if (refusal) return refusal
 
   const body = await parseJsonBody(request)
   if (body instanceof NextResponse) return body
 
-  const { baseUrl, apiToken, platformType, apiPath } = body as {
-    baseUrl?: string
+  const { slug, apiToken, useProxy } = body as {
+    slug?: string
     apiToken?: string
-    platformType?: string
-    apiPath?: string
+    useProxy?: unknown
   }
 
-  if (!baseUrl || typeof baseUrl !== "string" || !apiToken || typeof apiToken !== "string") {
-    return NextResponse.json({ error: "baseUrl and apiToken are required" }, { status: 400 })
+  // The slug's registry entry settles address, platform and API path, so nothing
+  // else in the body can choose where the token goes.
+  const site = trackerSiteFor({ registrySlug: typeof slug === "string" ? slug.trim() : null })
+  if (!site) {
+    return NextResponse.json({ error: TRACKER_UNLINKED_ERROR }, { status: 400 })
+  }
+  if (site.entry.defunct) {
+    return NextResponse.json({ error: TRACKER_DEFUNCT_ERROR }, { status: 400 })
   }
 
-  const trimmedBaseUrl = baseUrl.trim()
+  if (!apiToken || typeof apiToken !== "string") {
+    return NextResponse.json({ error: "apiToken is required" }, { status: 400 })
+  }
+
   const trimmedApiToken = apiToken.trim()
-  const platform = typeof platformType === "string" ? platformType : "unit3d"
-
-  const maxTokenLength = platform === "avistaz" ? AVISTAZ_TOKEN_MAX : TRACKER_TOKEN_MAX
-  const tokenErr = validateMaxLength(trimmedApiToken, maxTokenLength, "API token")
+  const tokenErr = validateMaxLength(trimmedApiToken, maxTokenLengthFor(site.platform), "API token")
   if (tokenErr) return tokenErr
-
-  const urlLenErr = validateMaxLength(trimmedBaseUrl, TRACKER_URL_MAX, "URL")
-  if (urlLenErr) return urlLenErr
-
-  const urlErr = validateHttpUrl(trimmedBaseUrl)
-  if (urlErr) return urlErr
-
-  if (!VALID_PLATFORM_TYPES.includes(platform as (typeof VALID_PLATFORM_TYPES)[number])) {
-    return NextResponse.json({ error: "Invalid platform type" }, { status: 400 })
-  }
 
   try {
     const key = decodeKey(auth)
@@ -75,33 +64,19 @@ export async function POST(request: Request) {
       .from(appSettings)
       .limit(1)
 
-    const proxyAgent = settings ? buildProxyAgentFromSettings(settings, key) : undefined
+    // An explicit false tests directly, the choice of a tracker that polls without
+    // the proxy. Otherwise the switch decides, and settings it can't use are refused.
+    const proxyAgent =
+      settings && useProxy !== false ? buildProxyAgentFromSettings(settings, key) : undefined
 
-    const adapter = getAdapter(platform)
-    const defaultPath = DEFAULT_API_PATHS[platform] ?? "/api/user"
-    const rawPath = typeof apiPath === "string" && apiPath.startsWith("/") ? apiPath : defaultPath
-    const pathLenErr = validateMaxLength(rawPath, LONG_STRING_MAX, "API path")
-    if (pathLenErr) return pathLenErr
-    const path = rawPath
-    const fetchOptions = buildFetchOptions(trimmedBaseUrl, {
-      proxyAgent: proxyAgent ?? undefined,
-    })
-    const stats = await adapter.fetchStats(trimmedBaseUrl, trimmedApiToken, path, fetchOptions)
+    const adapter = getAdapter(site.platform)
+    const fetchOptions = buildFetchOptions({ entry: site.entry, proxyAgent })
+    const stats = await adapter.fetchStats(site.url, trimmedApiToken, site.apiPath, fetchOptions)
 
     const result: Record<string, unknown> = {
       success: true,
       username: stats.username,
       group: stats.group,
-    }
-
-    if (platform === "avistaz") {
-      log.debug(
-        {
-          route: "POST /api/trackers/test-connection",
-          userAgent: request.headers.get("user-agent") ?? "",
-        },
-        "tracker test user agent captured"
-      )
     }
 
     return NextResponse.json(result)
@@ -111,8 +86,8 @@ export async function POST(request: Request) {
     log.warn(
       {
         route: "POST /api/trackers/test-connection",
-        platform,
-        baseUrl: trimmedBaseUrl,
+        platform: site.platform,
+        baseUrl: site.url,
         error: raw,
       },
       `tracker test failed: ${safeError}`

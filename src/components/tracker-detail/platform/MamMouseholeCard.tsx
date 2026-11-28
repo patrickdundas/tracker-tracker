@@ -8,19 +8,14 @@ import { Button } from "@/components/ui/Button"
 import { ChevronToggle } from "@/components/ui/ChevronToggle"
 import { InfoTip } from "@/components/ui/InfoTip"
 import { Notice } from "@/components/ui/Notice"
+import { StatusDot, type StatusDotTone } from "@/components/ui/StatusDot"
 import { useLocalStorage } from "@/hooks/useLocalStorage"
-
-interface MouseholeResponse {
-  ok: boolean
-  reason: string
-  ip: string | null
-  asn: number | null
-  asOrg: string | null
-  nextUpdateAt: string | null
-  lastUpdateAt: string | null
-  lastUpdateResult: string | null
-  mamUpdated: boolean | null
-}
+import {
+  MOUSEHOLE_DOCS,
+  type MouseholeStatusResponse,
+  mouseholeStatus,
+  stripUrlCredentials,
+} from "@/lib/mousehole"
 
 export interface MamMouseholeCardProps {
   trackerId: number
@@ -53,7 +48,7 @@ function formatResult(msg: string): string {
 }
 
 export function MamMouseholeCard({ trackerId, mouseholeUrl }: MamMouseholeCardProps) {
-  const [data, setData] = useState<MouseholeResponse | null>(null)
+  const [data, setData] = useState<MouseholeStatusResponse | null>(null)
   const [fetchError, setFetchError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [checking, setChecking] = useState(false)
@@ -74,10 +69,10 @@ export function MamMouseholeCard({ trackerId, mouseholeUrl }: MamMouseholeCardPr
           setFetchError(body?.error ?? `HTTP ${res.status}`)
           return
         }
-        const json: MouseholeResponse = await res.json()
+        const json: MouseholeStatusResponse = await res.json()
         setData(json)
         setFetchError(null)
-        nextUpdateAtRef.current = json.nextUpdateAt
+        nextUpdateAtRef.current = json.nextContactAt
       } catch (err) {
         if (err instanceof Error && err.name === "AbortError") return
         if (!mountedRef.current) return
@@ -199,15 +194,36 @@ export function MamMouseholeCard({ trackerId, mouseholeUrl }: MamMouseholeCardPr
 
   if (!data) return null
 
-  const isOk = data.ok
-  const isStale = !data.ok && data.reason === "needs_update"
+  const status = mouseholeStatus(data.result)
+  const isOk = status.tone === "success"
+  const isStale = status.tone === "warn"
   const countdownExpired = countdown === "00:00:00"
+  const mouseholeLink = stripUrlCredentials(mouseholeUrl)
+  // A refusal from Mousehole, or a poll or Check Now that failed after data
+  // loaded, is shown below the header so a collapsed card cannot read as healthy.
+  const notice = fetchError ?? data.stateError
+  // After a failed poll or Check Now the status is out of date, so it is greyed.
+  const pollFailed = fetchError !== null
+  const dotTone: StatusDotTone = pollFailed
+    ? "muted"
+    : isOk
+      ? "success"
+      : isStale
+        ? "warn"
+        : "danger"
+  const labelClass = pollFailed
+    ? "text-muted"
+    : isOk
+      ? "text-success"
+      : isStale
+        ? "text-warn"
+        : "text-danger"
 
   return (
     <div className="nm-inset-sm bg-control-bg max-w-xl rounded-nm-md flex overflow-hidden">
-      {/* Left: Logo — clickable, links to user's Mousehole instance */}
+      {/* Left: Logo (clickable, links to user's Mousehole instance) */}
       <a
-        href={mouseholeUrl}
+        href={mouseholeLink}
         target="_blank"
         rel="noopener noreferrer"
         className="flex items-center justify-center px-4 shrink-0 rounded-l-nm-md hover:bg-overlay/20 transition-colors"
@@ -218,36 +234,34 @@ export function MamMouseholeCard({ trackerId, mouseholeUrl }: MamMouseholeCardPr
           alt="Mousehole"
           width={32}
           height={32}
-          className="invert opacity-70"
+          // Raised by the header row's offset, so it lines up with the header text.
+          className="invert opacity-70 -translate-y-[1.5px]"
           aria-hidden="true"
         />
       </a>
 
-      {/* Right: Content — separated from logo by gap, not border */}
-      <div className="flex flex-col flex-1 min-w-0 py-3 pr-4 pl-1">
-        {/* Header — always visible */}
-        <div className="flex items-center justify-between gap-4 w-full">
+      {/* Right: Content (separated from logo by gap, not border) */}
+      <div className="flex flex-col flex-1 min-w-0 pt-3 pb-3.25 pr-4 pl-1">
+        {/* Header (always visible). All in Space Mono at one size so the pieces share a
+            line; it sits about a pixel low in its line box, so the row is raised and
+            the centred info icon lowered to match, as on the TrackerHub card. */}
+        <div className="flex items-center justify-between gap-4 w-full -translate-y-px">
           <button
             type="button"
             onClick={() => setExpanded((prev) => !prev)}
             className="flex items-center gap-2 cursor-pointer min-w-0"
           >
             <ChevronToggle expanded={expanded} className="text-muted" />
+            <StatusDot tone={dotTone} glow={!pollFailed} />
             <span
               className={clsx(
-                "inline-block w-2 h-2 rounded-full shrink-0",
-                isOk ? "bg-success animate-pulse-glow" : isStale ? "bg-warn" : "bg-danger"
-              )}
-            />
-            <span
-              className={clsx(
-                "text-sm font-mono font-semibold tracking-wider uppercase",
-                isOk ? "text-success" : isStale ? "text-warn" : "text-danger"
+                "text-xs font-mono font-semibold tracking-wider uppercase",
+                labelClass
               )}
             >
-              {isOk ? "OK" : isStale ? "Stale" : "Down"}
+              {status.label}
             </span>
-            <span className="text-xs font-sans text-muted">Mousehole</span>
+            <span className="text-xs font-mono text-muted">Mousehole</span>
           </button>
 
           <div className="flex items-center gap-2 shrink-0">
@@ -270,11 +284,13 @@ export function MamMouseholeCard({ trackerId, mouseholeUrl }: MamMouseholeCardPr
             <InfoTip
               content="Mousehole keeps your MAM seedbox IP updated automatically."
               size="sm"
-              className="ml-1"
-              docs={{ href: "https://github.com/t-mart/mousehole", description: "Mousehole docs" }}
+              className="ml-1 translate-y-px"
+              docs={MOUSEHOLE_DOCS}
             />
           </div>
         </div>
+
+        {notice && <Notice message={notice} className="mt-2" />}
 
         {/* Expandable details */}
         <div
@@ -296,9 +312,9 @@ export function MamMouseholeCard({ trackerId, mouseholeUrl }: MamMouseholeCardPr
             </div>
 
             {/* Last result */}
-            {data.lastUpdateResult && (
+            {data.lastMessage && (
               <div className="text-xs font-mono text-muted">
-                Last check: {formatResult(data.lastUpdateResult)}
+                Last check: {formatResult(data.lastMessage)}
               </div>
             )}
 
@@ -320,7 +336,7 @@ export function MamMouseholeCard({ trackerId, mouseholeUrl }: MamMouseholeCardPr
                 size="sm"
                 disabled={checking}
                 onClick={handleCheckNow}
-                text={checking ? "Checking..." : "Check Now"}
+                text={checking ? "Checking…" : "Check Now"}
               />
             </div>
           </div>

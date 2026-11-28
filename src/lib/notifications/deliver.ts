@@ -1,8 +1,9 @@
 // src/lib/notifications/deliver.ts
 
-import { sanitizeNetworkError } from "@/lib/error-utils"
+import { classifyFetchError, sanitizeNetworkError } from "@/lib/error-utils"
 import { NOTIFICATION_COOLDOWN_MAX_MS } from "@/lib/limits"
 import { log } from "@/lib/logger"
+import { isOutboundDisabled, OUTBOUND_DISABLED_ERROR } from "@/lib/network"
 import type { DiscordEmbed } from "./payload"
 
 export interface CircuitState {
@@ -10,7 +11,7 @@ export interface CircuitState {
   openUntil: Date | null
 }
 
-// HMR-safe circuit breaker state — one per notification target
+// HMR-safe circuit breaker state. One per notification target.
 const g = globalThis as typeof globalThis & {
   __notificationCircuits?: Map<number, CircuitState>
 }
@@ -22,10 +23,12 @@ function getCircuits(): Map<number, CircuitState> {
 const MAX_FAILURES = 3
 const DEFAULT_COOLDOWN_MS = 60_000
 
+/** @internal Used by tests. */
 export function getCircuitState(targetId: number): CircuitState {
   return getCircuits().get(targetId) ?? { failures: 0, openUntil: null }
 }
 
+/** @internal Used by tests. */
 export function resetCircuitBreaker(targetId: number): void {
   getCircuits().delete(targetId)
 }
@@ -47,7 +50,7 @@ function recordFailure(targetId: number, retryAfterMs?: number): void {
   if (state.failures >= MAX_FAILURES) {
     const cooldown = retryAfterMs ?? DEFAULT_COOLDOWN_MS
     state.openUntil = new Date(Date.now() + cooldown)
-    log.warn(`Notification circuit breaker opened for target ${targetId} — ${cooldown}ms cooldown`)
+    log.warn(`Notification circuit breaker opened for target ${targetId}, ${cooldown}ms cooldown`)
   }
   circuits.set(targetId, state)
 }
@@ -67,8 +70,16 @@ export async function deliverDiscordWebhook(
   webhookUrl: string,
   embeds: DiscordEmbed[]
 ): Promise<DeliveryResult> {
+  // Not counted as a failure, so the breaker is closed when the switch comes off.
+  if (isOutboundDisabled()) {
+    return { success: false, status: "failed", error: OUTBOUND_DISABLED_ERROR }
+  }
   if (isCircuitOpen(targetId)) {
-    return { success: false, status: "failed", error: "Circuit breaker open — skipping delivery" }
+    return {
+      success: false,
+      status: "failed",
+      error: "Paused after repeated failed deliveries. Try again in a few minutes",
+    }
   }
 
   try {
@@ -92,7 +103,7 @@ export async function deliverDiscordWebhook(
         NOTIFICATION_COOLDOWN_MAX_MS
       ) // cap at 5 min
       recordFailure(targetId, retryAfter)
-      log.warn(`Discord rate limit for target ${targetId} — retry after ${retryAfter}ms`)
+      log.warn(`Discord rate limit for target ${targetId}, retry after ${retryAfter}ms`)
       return { success: false, status: "rate_limited", error: "Rate limited by Discord" }
     }
 
@@ -101,7 +112,9 @@ export async function deliverDiscordWebhook(
     recordFailure(targetId)
     return { success: false, status: "failed", error: sanitizeNetworkError(raw, "Delivery failed") }
   } catch (err) {
-    const raw = err instanceof Error ? err.message : "Unknown error"
+    // undici rejects with "fetch failed" and keeps the reason in the cause.
+    const host = URL.canParse(webhookUrl) ? new URL(webhookUrl).hostname : "webhook"
+    const raw = classifyFetchError(err, host).message
     log.error(`Notification delivery failed for target ${targetId}: ${raw}`)
     recordFailure(targetId)
     return { success: false, status: "failed", error: sanitizeNetworkError(raw, "Delivery failed") }

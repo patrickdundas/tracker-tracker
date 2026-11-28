@@ -4,7 +4,7 @@
 
 import { access, mkdir } from "node:fs/promises"
 import path from "node:path"
-import { eq } from "drizzle-orm"
+import { and, eq, isNotNull } from "drizzle-orm"
 import { NextResponse } from "next/server"
 import {
   authenticate,
@@ -16,9 +16,14 @@ import {
 import { VALID_BACKUP_FREQUENCIES } from "@/lib/backup"
 import { encrypt } from "@/lib/crypto"
 import { db } from "@/lib/db"
-import { appSettings } from "@/lib/db/schema"
+import { appSettings, trackers } from "@/lib/db/schema"
 import { QBITMANAGE_KEYS } from "@/lib/download-clients/qbt/qbitmanage-defaults"
-import { errMsg } from "@/lib/error-utils"
+import {
+  errMsg,
+  PROXY_HOST_REQUIRED_ERROR,
+  PROXY_HOST_UNUSABLE_ERROR,
+  PROXY_PASSWORD_UNREADABLE_ERROR,
+} from "@/lib/error-utils"
 import {
   BACKUP_PASSWORD_MAX,
   BACKUP_RETENTION_MAX,
@@ -39,13 +44,13 @@ import {
   SHORT_NAME_MAX,
   SNAPSHOT_RETENTION_MAX,
   SNAPSHOT_RETENTION_MIN,
-  USERNAME_MAX,
-  USERNAME_MIN,
+  validateUsername,
 } from "@/lib/limits"
 import { log } from "@/lib/logger"
 import { scrubSnapshotUsernames } from "@/lib/privacy-db"
 import { fetchSettings, serializeSettingsResponse } from "@/lib/server-data"
-import { PROXY_HOST_PATTERN, VALID_PROXY_TYPES } from "@/lib/tunnel"
+import { PAUSE_RESET } from "@/lib/tracker-status"
+import { makesProxyAgent, PROXY_HOST_PATTERN, VALID_PROXY_TYPES } from "@/lib/tunnel"
 import { isValidPort } from "@/lib/validators"
 
 export async function GET() {
@@ -78,17 +83,18 @@ export async function PATCH(request: Request) {
   // --- Username ---
   if (body.username !== undefined) {
     if (body.username === null || body.username === "") {
+      // Clearing is allowed here and only here; login then stops asking for one.
       updates.username = null
-    } else if (typeof body.username === "string") {
-      if (body.username.length < USERNAME_MIN || body.username.length > USERNAME_MAX) {
-        return NextResponse.json(
-          { error: `Username must be between ${USERNAME_MIN} and ${USERNAME_MAX} characters` },
-          { status: 400 }
-        )
-      }
-      updates.username = body.username.trim()
     } else {
-      return NextResponse.json({ error: "Invalid username" }, { status: 400 })
+      // Shared with setup and the post-login prompt. Used to measure length
+      // against untrimmed input then store trimmed, so "  ab  " satisfied the
+      // minimum and stored a 2-character name with no character class check.
+      // This route writes values the other two paths could not produce.
+      const check = validateUsername(body.username)
+      if (!check.ok) {
+        return NextResponse.json({ error: check.error }, { status: 400 })
+      }
+      updates.username = check.username
     }
   }
 
@@ -282,6 +288,27 @@ export async function PATCH(request: Request) {
     }
   }
 
+  // With no host, or one the pattern passes and the agent build then refuses,
+  // such as one with a port in it or a bare IPv6 address, every proxied request
+  // would fail. Checked against what the row will hold, since the proxy type
+  // decides whether some fit, and only when that row has the proxy on. A save that
+  // leaves it off goes through whatever the host, so a broken proxy can always be
+  // switched off, and turning it on later is checked then.
+  if (
+    body.proxyEnabled === true ||
+    body.proxyType !== undefined ||
+    body.proxyHost !== undefined ||
+    body.proxyPort !== undefined
+  ) {
+    const endpoint = { ...settings, ...updates }
+    if (endpoint.proxyEnabled && !endpoint.proxyHost) {
+      return NextResponse.json({ error: PROXY_HOST_REQUIRED_ERROR }, { status: 400 })
+    }
+    if (endpoint.proxyEnabled && !makesProxyAgent(endpoint)) {
+      return NextResponse.json({ error: PROXY_HOST_UNUSABLE_ERROR }, { status: 400 })
+    }
+  }
+
   // --- Store usernames (privacy toggle) ---
   if (body.storeUsernames !== undefined) {
     if (typeof body.storeUsernames !== "boolean") {
@@ -293,6 +320,23 @@ export async function PATCH(request: Request) {
     if (!body.storeUsernames && body.scrubExisting) {
       await scrubSnapshotUsernames()
     }
+  }
+
+  // --- Credential vault opt-in gate ---
+  //
+  // Toggling this OFF deliberately does NOT touch trackers.encrypted_credentials.
+  // The flag gates the routes; the ciphertext stays put, keeps being re-keyed by
+  // change-password and keeps riding along in backups. Flipping the toggle back
+  // on restores the vaults intact. Disabling a feature must not be destructive.
+  // That is what the Danger Zone is for.
+  if (body.credentialVaultEnabled !== undefined) {
+    if (typeof body.credentialVaultEnabled !== "boolean") {
+      return NextResponse.json(
+        { error: "credentialVaultEnabled must be a boolean" },
+        { status: 400 }
+      )
+    }
+    updates.credentialVaultEnabled = body.credentialVaultEnabled
   }
 
   // --- qbitmanage config ---
@@ -426,23 +470,6 @@ export async function PATCH(request: Request) {
   }
 
   // --- Image hosting API keys ---
-  if (body.ptpimgApiKey !== undefined) {
-    if (body.ptpimgApiKey === null || body.ptpimgApiKey === "") {
-      updates.encryptedPtpimgApiKey = null
-    } else if (typeof body.ptpimgApiKey === "string") {
-      const ptpimgApiKeyErr = validateMaxLength(
-        body.ptpimgApiKey,
-        LONG_STRING_MAX,
-        "PTPimg API key"
-      )
-      if (ptpimgApiKeyErr) return ptpimgApiKeyErr
-      const key = decodeKey(auth)
-      updates.encryptedPtpimgApiKey = encrypt(body.ptpimgApiKey, key)
-    } else {
-      return NextResponse.json({ error: "Invalid ptpimgApiKey" }, { status: 400 })
-    }
-  }
-
   if (body.oeimgApiKey !== undefined) {
     if (body.oeimgApiKey === null || body.oeimgApiKey === "") {
       updates.encryptedOeimgApiKey = null
@@ -511,7 +538,22 @@ export async function PATCH(request: Request) {
   }
 
   try {
-    await db.update(appSettings).set(updates).where(eq(appSettings.id, settings.id))
+    await db.transaction(async (tx) => {
+      await tx.update(appSettings).set(updates).where(eq(appSettings.id, settings.id))
+      // A password saved here decrypts, so the trackers paused because the stored
+      // one wouldn't can poll again. A user's own pause stays.
+      if (updates.encryptedProxyPassword) {
+        await tx
+          .update(trackers)
+          .set({ ...PAUSE_RESET, updatedAt: new Date() })
+          .where(
+            and(
+              isNotNull(trackers.pausedAt),
+              eq(trackers.lastError, PROXY_PASSWORD_UNREADABLE_ERROR)
+            )
+          )
+      }
+    })
     log.info({ route: "PATCH /api/settings", fields: Object.keys(updates) }, "settings updated")
 
     // Re-fetch to return current state

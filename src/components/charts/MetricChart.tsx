@@ -4,7 +4,8 @@
 import type { EChartsOption } from "echarts"
 import { useState } from "react"
 import { TabBar } from "@/components/ui/TabBar"
-import { bytesToGiB, formatCount } from "@/lib/formatters"
+import { getComplementaryColor } from "@/lib/color-utils"
+import { bytesToGiB, formatCount, formatRatio } from "@/lib/formatters"
 import { isValidHex } from "@/lib/validators"
 import type { Snapshot } from "@/types/api"
 import { ChartECharts } from "./lib/ChartECharts"
@@ -21,6 +22,14 @@ import {
 } from "./lib/chart-helpers"
 import { computeDailyDeltas } from "./lib/chart-transforms"
 import { LogScaleToggle } from "./lib/LogScaleToggle"
+import { OutageBandLegend } from "./lib/OutageBandLegend"
+import { useOutageBands } from "./lib/OutageBandsProvider"
+import {
+  appendOutageBandSeries,
+  type ChartOutageBands,
+  NO_OUTAGE_BANDS,
+  timeRangeOf,
+} from "./lib/outage-bands"
 import {
   CHART_THEME,
   chartAxisLabel,
@@ -31,7 +40,6 @@ import {
   chartTooltip,
   chartTooltipHeader,
   chartTooltipRow,
-  downloadSeriesColor,
   escHtml,
   formatChartTimestamp,
 } from "./lib/theme"
@@ -62,11 +70,14 @@ interface MetricChartProps {
   accentColor?: string
   height?: number
   baselineValue?: number
+  /** The tracker's own name for its bonus points; names the seedbonus series, axis and tooltip unit. */
+  bonusName?: string
 }
 
 // ── Metric configuration map ──
 
-const METRIC_CONFIGS: Record<Exclude<Metric, "dailyDelta">, MetricConfig> = {
+/** @internal Used by tests. */
+export const METRIC_CONFIGS: Record<Exclude<Metric, "dailyDelta">, MetricConfig> = {
   shareScore: {
     label: "Share Score",
     unit: "pts",
@@ -103,6 +114,13 @@ const METRIC_CONFIGS: Record<Exclude<Metric, "dailyDelta">, MetricConfig> = {
   },
 }
 
+function configFor(metric: Exclude<Metric, "dailyDelta">, bonusName?: string): MetricConfig {
+  const config = METRIC_CONFIGS[metric]
+  return metric === "seedbonus" && bonusName
+    ? { ...config, label: bonusName, unit: bonusName }
+    : config
+}
+
 const BORDER_SOFT = CHART_THEME.gridLine
 const TERTIARY_COLOR = CHART_THEME.textTertiary
 
@@ -121,7 +139,9 @@ function buildLineOption(
   let { unit } = config
   let divisor = 1
   if (unit === "GiB") {
-    const maxGiB = Math.max(...rawData.filter((v): v is number => v !== null), 0)
+    // Magnitude: buffer is signed, and an all-deficit series has a max of 0,
+    // which would label a -2.4 TiB buffer in GiB.
+    const maxGiB = Math.max(...rawData.filter((v): v is number => v !== null).map(Math.abs), 0)
     ;({ divisor, unit } = autoByteScale(maxGiB))
   }
 
@@ -133,6 +153,13 @@ function buildLineOption(
     })
     .filter((d): d is [number, number] => d !== null)
   const dotSize = adaptiveDotSize(snapshots.length)
+
+  // A log axis cannot represent 0 or negative values. ECharts drops those
+  // points and, because yAxisAutoRange is skipped in log mode, the axis is
+  // left unbounded. Pin the floor to the smallest value
+  // actually plottable on a log scale.
+  const positiveValues = data.map(([, v]) => v).filter((v) => v > 0)
+  const logRange = useLog && positiveValues.length > 0 ? { min: Math.min(...positiveValues) } : {}
 
   const showSlider = snapshots.length >= 30
   const dataZoom: EChartsOption["dataZoom"] = showSlider
@@ -168,7 +195,9 @@ function buildLineOption(
       type: useLog ? "log" : "value",
       name: useLog ? `${unit} (log)` : unit,
       scale: true,
-      ...(useLog ? {} : yAxisAutoRange({ allowNegative: config.allowNegative, baselineValue })),
+      ...(useLog
+        ? logRange
+        : yAxisAutoRange({ allowNegative: config.allowNegative, baselineValue })),
       nameTextStyle: {
         color: TERTIARY_COLOR,
         fontFamily: CHART_THEME.fontMono,
@@ -197,10 +226,12 @@ function buildLineOption(
         lineStyle: {
           color: safeAccent,
           width: 2,
+          shadowColor: safeAccent,
+          shadowBlur: 8,
         },
         areaStyle: buildGlowAreaStyle(safeAccent),
         emphasis: {
-          lineStyle: { width: 3 },
+          lineStyle: { shadowBlur: 16, shadowColor: safeAccent },
         },
         markLine:
           baselineValue != null && baselineValue > 0
@@ -210,7 +241,7 @@ function buildLineOption(
                 lineStyle: { color: CHART_THEME.danger, type: "dashed", width: 1.5 },
                 label: {
                   show: true,
-                  formatter: `Min: ${baselineValue}`,
+                  formatter: `Min: ${formatRatio(baselineValue)}`,
                   position: "insideEndTop",
                   color: CHART_THEME.danger,
                   fontSize: CHART_THEME.fontSizeCompact,
@@ -246,9 +277,7 @@ function buildDailyDeltaOption(
   const finalUpload = uploadData.map((v) => Number((v / divisor).toFixed(3)))
   const finalDownload = downloadData.map((v) => Number((v / divisor).toFixed(3)))
 
-  // Download Δ series uses the semantic download color instead of a
-  // hue-rotated complement of the tracker color (see UploadDownloadChart).
-  const complementColor = downloadSeriesColor(safeAccent)
+  const complementColor = getComplementaryColor(safeAccent)
   const deltaDotSize = adaptiveDotSize(buckets.length, [30, 14])
 
   return {
@@ -309,9 +338,9 @@ function buildDailyDeltaOption(
               symbol: "circle",
               symbolSize: deltaDotSize,
               itemStyle: { color: safeAccent },
-              lineStyle: { color: safeAccent, width: 2 },
+              lineStyle: { color: safeAccent, width: 2, shadowColor: safeAccent, shadowBlur: 8 },
               areaStyle: buildGlowAreaStyle(safeAccent),
-              emphasis: { lineStyle: { width: 3 } },
+              emphasis: { lineStyle: { shadowBlur: 16, shadowColor: safeAccent } },
             },
             {
               name: "Download Δ",
@@ -325,9 +354,11 @@ function buildDailyDeltaOption(
               lineStyle: {
                 color: complementColor,
                 width: 2,
+                shadowColor: complementColor,
+                shadowBlur: 8,
               },
               areaStyle: buildGlowAreaStyle(complementColor, 0.2),
-              emphasis: { lineStyle: { width: 3 } },
+              emphasis: { lineStyle: { shadowBlur: 16, shadowColor: complementColor } },
             },
           ]
         : [
@@ -339,9 +370,7 @@ function buildDailyDeltaOption(
                 color: safeAccent,
                 borderRadius: [3, 3, 0, 0],
               },
-              emphasis: {
-                itemStyle: { borderColor: CHART_THEME.textPrimary, borderWidth: 1.5 },
-              },
+              emphasis: { itemStyle: { shadowBlur: 8, shadowColor: safeAccent } },
             },
             {
               name: "Download Δ",
@@ -351,9 +380,7 @@ function buildDailyDeltaOption(
                 color: complementColor,
                 borderRadius: [3, 3, 0, 0],
               },
-              emphasis: {
-                itemStyle: { borderColor: CHART_THEME.textPrimary, borderWidth: 1.5 },
-              },
+              emphasis: { itemStyle: { shadowBlur: 8, shadowColor: complementColor } },
             },
           ],
   }
@@ -367,36 +394,72 @@ function MetricChart({
   accentColor = CHART_THEME.accent,
   height = 350,
   baselineValue,
+  bonusName,
 }: MetricChartProps) {
   const [deltaMode, setDeltaMode] = useState<DeltaMode>("bar")
+  // Tracker snapshots: app bands only. A download-client outage cannot flatten
+  // a tracker poll, so a qBT band here would blame the wrong system.
+  const outages = useOutageBands("tracker")
 
   const safeAccent = isValidHex(accentColor) ? accentColor : CHART_THEME.accent
 
-  const config = metric !== "dailyDelta" ? METRIC_CONFIGS[metric] : null
+  const config = metric !== "dailyDelta" ? configFor(metric, bonusName) : null
   const ratioValues = config
     ? snapshots.map((s) => config.getValue(s)).filter((v): v is number => v !== null && v > 0)
     : []
-  const showLogToggle = metric === "ratio" || metric === "buffer" || metric === "seedbonus"
+
+  const showLogToggle =
+    (metric === "ratio" || metric === "seedbonus") && config?.allowNegative !== true
   const logScale = useLogScale(ratioValues, true)
 
   if (snapshots.length === 0) {
     return <ChartEmptyState height={height} message="No snapshot data yet." />
   }
 
-  const option =
-    metric === "dailyDelta"
+  // An infinite ratio (uploads, zero downloads) crosses the wire as `ratio: null`
+  // because JSON cannot carry Infinity. Infinity cannot be plotted on a linear
+  // or log axis either. Every point was dropped and the chart rendered a bare
+  // grid indistinguishable from no data
+  if (
+    metric === "ratio" &&
+    snapshots.every((s) => s.ratio === null) &&
+    snapshots.some((s) => s.ratioIsInfinite)
+  ) {
+    return (
+      <ChartEmptyState
+        height={height}
+        message="Ratio is infinite. Nothing was downloaded in this range, so there is no finite value to plot."
+      />
+    )
+  }
+
+  const baseOption =
+    config === null
       ? buildDailyDeltaOption(snapshots, safeAccent, deltaMode)
       : buildLineOption(
           snapshots,
-          METRIC_CONFIGS[metric],
+          config,
           safeAccent,
           metric === "ratio" ? baselineValue : undefined,
           showLogToggle ? logScale.effectiveLog : undefined
         )
 
-  if (option === null) {
+  if (baseOption === null) {
     return <ChartEmptyState height={height} message="Not enough data for daily deltas." />
   }
+
+  // The daily-delta view buckets by calendar day onto a CATEGORY axis, where a
+  // band's millisecond bounds have no meaning and a sub-day outage cannot
+  // be honestly positioned inside a day-wide bar. It gets the band series with
+  // nothing in it rather than no band series at all: ChartECharts renders in
+  // merge mode, so switching metrics on a mounted chart would otherwise leave
+  // the previous view's bands painted over this one.
+  const bands: ChartOutageBands = metric === "dailyDelta" ? NO_OUTAGE_BANDS : outages
+  const option = appendOutageBandSeries(
+    baseOption,
+    bands,
+    timeRangeOf(snapshots.map((s) => new Date(s.polledAt).getTime()))
+  )
 
   if (metric === "dailyDelta") {
     return (
@@ -427,9 +490,13 @@ function MetricChart({
         </div>
       )}
       <ChartECharts option={option} style={{ height, width: "100%" }} />
+      <OutageBandLegend
+        bands={bands}
+        range={timeRangeOf(snapshots.map((s) => new Date(s.polledAt).getTime()))}
+      />
     </div>
   )
 }
 
 export type { Metric, MetricChartProps, MetricConfig }
-export { METRIC_CONFIGS, MetricChart }
+export { MetricChart }

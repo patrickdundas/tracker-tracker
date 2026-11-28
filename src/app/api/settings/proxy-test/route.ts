@@ -7,16 +7,19 @@ import {
   authenticate,
   decodeKey,
   parseJsonBody,
+  refuseIfOutboundDisabled,
   validateMaxLength,
   validatePort,
 } from "@/lib/api-helpers"
 import { decrypt } from "@/lib/crypto"
 import { db } from "@/lib/db"
 import { appSettings } from "@/lib/db/schema"
+import { PROXY_HOST_UNUSABLE_ERROR, PROXY_PASSWORD_UNREADABLE_ERROR } from "@/lib/error-utils"
 import { CREDENTIAL_MAX, HOST_MAX } from "@/lib/limits"
 import { log } from "@/lib/logger"
 import {
   createProxyAgent,
+  makesProxyAgent,
   PROXY_HOST_PATTERN,
   type ProxyType,
   proxyFetch,
@@ -24,12 +27,14 @@ import {
 } from "@/lib/tunnel"
 
 const TEST_URL = "https://httpbin.org/ip"
-// Loose IP pattern — IPv4, IPv6, or comma-separated (httpbin returns this)
+// Loose IP pattern: IPv4, IPv6, or comma-separated (httpbin returns this)
 const IP_PATTERN = /^[\d.,: a-fA-F]+$/
 
 export async function POST(request: Request) {
   const auth = await authenticate()
   if (auth instanceof NextResponse) return auth
+  const refusal = refuseIfOutboundDisabled()
+  if (refusal) return refusal
 
   const body = await parseJsonBody(request)
   if (body instanceof NextResponse) return body
@@ -75,6 +80,13 @@ export async function POST(request: Request) {
   const portErr = validatePort(port)
   if (portErr) return portErr
 
+  // The settings save's check. A host the agent build refuses would otherwise
+  // throw inside the try below and read only "Proxy test failed".
+  const endpoint = { proxyType, proxyHost, proxyPort: port, proxyUsername: proxyUsername || null }
+  if (!makesProxyAgent(endpoint)) {
+    return NextResponse.json({ error: PROXY_HOST_UNUSABLE_ERROR }, { status: 400 })
+  }
+
   // Resolve password: use stored encrypted password or client-provided plaintext
   let resolvedPassword: string | null = proxyPassword || null
   if (useStoredPassword && !proxyPassword) {
@@ -90,11 +102,11 @@ export async function POST(request: Request) {
       } catch {
         log.error(
           { route: "POST /api/settings/proxy-test" },
-          "proxy test failed — password decrypt error"
+          "proxy test failed: password decrypt error"
         )
         return NextResponse.json(
-          { success: false, error: "Failed to decrypt stored proxy password" },
-          { status: 500 }
+          { success: false, error: PROXY_PASSWORD_UNREADABLE_ERROR },
+          { status: 422 }
         )
       }
     }
@@ -120,7 +132,7 @@ export async function POST(request: Request) {
 
     const data = (await response.json()) as { origin?: string }
 
-    // Sanitize origin — only return if it matches an IP-like pattern
+    // Sanitize origin. Only return if it matches an IP-like pattern
     const origin =
       typeof data.origin === "string" && IP_PATTERN.test(data.origin) ? data.origin : null
 

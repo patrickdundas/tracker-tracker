@@ -11,11 +11,14 @@ interface PollingIntervals {
   trackerRefetchMs: number
   /** Client snapshot refetch interval in ms (from minimum pollIntervalSeconds across clients) */
   clientRefetchMs: number
+  /** The server's tracker poll interval, null until settings load */
+  trackerPollIntervalMinutes: number | null
 }
 
 const DEFAULT_TRACKER_MS = 60_000
 const DEFAULT_CLIENT_MS = 5 * 60 * 1000
 
+/** @internal Used by tests. */
 export function selectMinPollInterval(clients: SafeDownloadClient[]): number | null {
   const enabled = clients.filter((c) => c.enabled)
   if (enabled.length === 0) return null
@@ -50,5 +53,9 @@ export function usePollingIntervals(): PollingIntervals {
 
   const clientRefetchMs = clientsData ? clientsData * 1000 : DEFAULT_CLIENT_MS
 
-  return { trackerRefetchMs, clientRefetchMs }
+  return {
+    trackerRefetchMs,
+    clientRefetchMs,
+    trackerPollIntervalMinutes: settingsData?.trackerPollIntervalMinutes ?? null,
+  }
 }

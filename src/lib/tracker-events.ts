@@ -2,7 +2,7 @@
 //
 // Functions: checkRatioBelowMinimum, checkRatioDelta, checkRatioBelowMinimumTransition,
 //            checkTrackerError, checkWarnedTransition, checkZeroSeeding,
-//            checkHnrIncrease, checkBufferMilestoneCrossed, checkRankChange,
+//            checkHnrIncrease, checkHnrSustained, checkBufferMilestoneCrossed, checkRankChange,
 //            checkAnniversaryMilestone, checkBonusCapReached, checkVipExpiringSoon,
 //            checkUnsatisfiedLimitApproaching, checkActiveHnrs, checkDownloadDisabled,
 //            EVENT_SNOOZE_MS
@@ -10,6 +10,7 @@
 // Shared pure-function event detection checks. No framework imports, no DB imports.
 // Importable from both client-side dashboard code and server-side scheduler code.
 
+import { HNR_SUSTAINED_POLLS_DEFAULT, HNR_SUSTAINED_POLLS_MAX } from "@/lib/limits"
 import type { NotificationEventType } from "@/lib/notifications/types"
 import { isRedacted } from "@/lib/privacy"
 
@@ -82,44 +83,10 @@ export function checkHnrIncrease(previousHnrs: number | null, currentHnrs: numbe
 }
 
 /**
- * Default number of consecutive polls an HnR increase must survive before it notifies.
- *
- * Sized from measurement, not taste: across 11 days of hourly TorrentLeech polls the counter
- * blipped to 1 four separate times, for runs of 5, 4, 2 and 4 polls, self-clearing every time.
- * 6 is the smallest value that suppresses all of them. A genuine hit-and-run is a recorded
- * penalty that never clears, so the only cost of waiting is a few hours of notice on something
- * already irreversible.
- */
-export const HNR_SUSTAINED_POLLS_DEFAULT = 6
-
-/**
- * Upper bound on the configurable poll run. The scheduler fetches HNR_SUSTAINED_POLLS_MAX + 1
- * snapshots, so a larger threshold could never be satisfied — checkHnrSustained clamps to this
- * rather than silently never firing, which is the failure mode that would look like "no HnRs".
- */
-export const HNR_SUSTAINED_POLLS_MAX = 12
-
-/** How many prior snapshots the scheduler must load to satisfy HNR_SUSTAINED_POLLS_MAX. */
-export const HNR_HISTORY_POLLS = HNR_SUSTAINED_POLLS_MAX + 1
-
-/**
- * Debounced variant of checkHnrIncrease: fires only once an increase has HELD for
- * `requiredPolls` consecutive polls.
- *
- * Some trackers (confirmed on TorrentLeech) publish a LIVE "not currently satisfying"
- * counter rather than a permanent strike record. Stale tracker-side leech records age
- * out through it, so the count blips 0 -> 1 -> 0 over a few hours with nothing actually
- * wrong. checkHnrIncrease fires on every one of those blips. A real hit-and-run is a
- * recorded penalty and never clears, so requiring persistence separates the two without
- * risking a missed strike — it only delays the alert by `requiredPolls` poll intervals.
- *
- * `history` is newest-first and INCLUDES the current value: [current, prev, prev-1, ...].
- *
- * Fires exactly once per increase, on the poll where the run reaches `requiredPolls`:
- * the increase must sit at index requiredPolls-1 (against the value immediately before
- * it), and every newer sample must have held at or above that raised level. A later poll
- * shifts the increase past that index and stops matching, so an elevated-but-flat counter
- * does not re-notify.
+ * Debounced checkHnrIncrease: fires once, on the poll where an increase has held for
+ * `requiredPolls` consecutive polls. Some trackers (TorrentLeech) report a live
+ * "not currently satisfying" count that blips 0 -> 1 -> 0; a real strike never clears.
+ * `history` is newest-first and includes the current value.
  */
 export function checkHnrSustained(
   history: (number | null)[],
@@ -130,18 +97,17 @@ export function checkHnrSustained(
     : HNR_SUSTAINED_POLLS_DEFAULT
   const n = Math.min(HNR_SUSTAINED_POLLS_MAX, Math.max(1, requested))
 
-  // Need the n samples of the run plus the one before it to prove an increase happened.
-  if (history.length < n + 1) return false
+  // A null is a poll that read no count, not a reset, so it is skipped.
+  const known = history.filter((v): v is number => typeof v === "number")
+  // The run's n samples plus the one before it, to prove an increase happened.
+  if (known.length < n + 1) return false
 
-  const window = history.slice(0, n + 1)
-  if (window.some((v) => v === null || v === undefined)) return false
-  const values = window as number[]
+  const values = known.slice(0, n + 1)
 
   const raised = values[n - 1] // oldest sample of the candidate run
-  const baseline = values[n] // the sample immediately before the run
-
-  if (raised <= baseline) return false // no increase at that offset
-  return values.slice(0, n - 1).every((v) => v >= raised) // and it held ever since
+  const baseline = values[n]
+  if (raised <= baseline) return false
+  return values.slice(0, n - 1).every((v) => v >= raised)
 }
 
 export function checkBufferMilestoneCrossed(
@@ -274,10 +240,10 @@ export const EVENT_SNOOZE_MS: Record<NotificationEventType, number> = {
   tracker_down: 6 * 60 * 60 * 1000, // 6 hours
   buffer_milestone: 6 * 60 * 60 * 1000, // 6 hours
   warned: 6 * 60 * 60 * 1000, // 6 hours
-  ratio_danger: 24 * 60 * 60 * 1000, // 24 hours — state-based, fires while below minimum
-  zero_seeding: 24 * 60 * 60 * 1000, // 24 hours — state-based, fires while at 0 seeds
-  rank_change: 7 * 24 * 60 * 60 * 1000, // 7 days — rare event, one notification per change
-  anniversary: 7 * 24 * 60 * 60 * 1000, // 7 days — longer than the ±3-day detection window
+  ratio_danger: 24 * 60 * 60 * 1000, // 24 hours. State-based, fires while below minimum
+  zero_seeding: 24 * 60 * 60 * 1000, // 24 hours. State-based, fires while at 0 seeds
+  rank_change: 7 * 24 * 60 * 60 * 1000, // 7 days. Rare event, one notification per change
+  anniversary: 7 * 24 * 60 * 60 * 1000, // 7 days. Longer than the ±3-day detection window
   bonus_cap: 24 * 60 * 60 * 1000, // 24 hours
   vip_expiring: 24 * 60 * 60 * 1000, // 24 hours
   unsatisfied_limit: 6 * 60 * 60 * 1000, // 6 hours

@@ -3,7 +3,7 @@
 // Functions: POST
 
 import { NextResponse } from "next/server"
-import { authenticate, decodeKey } from "@/lib/api-helpers"
+import { authenticate, decodeKey, refuseIfOutboundDisabled } from "@/lib/api-helpers"
 import { decrypt } from "@/lib/crypto"
 import { db } from "@/lib/db"
 import { appSettings } from "@/lib/db/schema"
@@ -12,7 +12,7 @@ import { getImageHostAdapter } from "@/lib/image-hosting"
 import { IMAGE_EXPIRATION_MAX, UPLOAD_IMAGE_MAX_BYTES } from "@/lib/limits"
 import { log } from "@/lib/logger"
 
-const VALID_HOSTS = new Set<ImageHostId>(["ptpimg", "onlyimage", "imgbb"])
+const VALID_HOSTS = new Set<ImageHostId>(["onlyimage", "imgbb"])
 const VALID_MIME_TYPES = [
   "image/jpeg",
   "image/png",
@@ -24,7 +24,7 @@ const VALID_MIME_TYPES = [
 
 /**
  * Magic-byte signatures for MIME types we can validate by file header.
- * Types without a fixed header (gif, bmp, avif) are omitted — they pass through
+ * Types without a fixed header (gif, bmp, avif) are omitted. They pass through
  * without magic-byte verification rather than being wrongly rejected.
  */
 const MAGIC_BYTES: Record<string, number[]> = {
@@ -35,7 +35,7 @@ const MAGIC_BYTES: Record<string, number[]> = {
 
 function matchesMagicBytes(buf: Buffer, mimeType: string): boolean {
   const magic = MAGIC_BYTES[mimeType]
-  if (!magic) return true // No signature defined — allow through
+  if (!magic) return true // No signature defined. Allow through
   if (buf.length < magic.length) return false
   return magic.every((byte, i) => buf[i] === byte)
 }
@@ -43,6 +43,8 @@ function matchesMagicBytes(buf: Buffer, mimeType: string): boolean {
 export async function POST(request: Request) {
   const auth = await authenticate()
   if (auth instanceof NextResponse) return auth
+  const refusal = refuseIfOutboundDisabled()
+  if (refusal) return refusal
 
   // Parse form data
   let formData: FormData
@@ -97,11 +99,10 @@ export async function POST(request: Request) {
     expirationSeconds = parsed > 0 ? Math.round(parsed) : null
   }
 
-  // Look up encrypted API key from DB — column-projected select to avoid
+  // Look up encrypted API key from DB. Column-projected select to avoid
   // pulling sensitive fields (passwordHash, totpSecret, etc.) into memory.
   const [settings] = await db
     .select({
-      encryptedPtpimgApiKey: appSettings.encryptedPtpimgApiKey,
       encryptedOeimgApiKey: appSettings.encryptedOeimgApiKey,
       encryptedImgbbApiKey: appSettings.encryptedImgbbApiKey,
     })
@@ -111,13 +112,9 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "App not configured" }, { status: 400 })
   }
 
-  // Type-safe column lookup — compiler catches renamed columns
+  // Type-safe column lookup: compiler catches renamed columns
   const encryptedKey =
-    hostId === "ptpimg"
-      ? settings.encryptedPtpimgApiKey
-      : hostId === "onlyimage"
-        ? settings.encryptedOeimgApiKey
-        : settings.encryptedImgbbApiKey
+    hostId === "onlyimage" ? settings.encryptedOeimgApiKey : settings.encryptedImgbbApiKey
 
   if (!encryptedKey) {
     return NextResponse.json({ error: `No API key configured for ${hostId}` }, { status: 400 })
@@ -129,7 +126,10 @@ export async function POST(request: Request) {
   try {
     apiKey = decrypt(encryptedKey, key)
   } catch {
-    return NextResponse.json({ error: "Failed to decrypt API key" }, { status: 500 })
+    return NextResponse.json(
+      { error: "Stored API key for this image host can't be read. Enter it again in Settings" },
+      { status: 500 }
+    )
   }
 
   // Upload
@@ -138,7 +138,7 @@ export async function POST(request: Request) {
   const rawName = file instanceof File ? file.name : "image.png"
   const fileName = rawName.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 100)
 
-  // Magic-byte validation — verify actual file content matches declared MIME type.
+  // Magic-byte validation. Verify actual file content matches declared MIME type.
   // Catches renamed/mistyped files that bypass the client-supplied type check above.
   if (!matchesMagicBytes(fileBuffer, file.type)) {
     return NextResponse.json(

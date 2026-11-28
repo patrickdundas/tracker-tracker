@@ -11,16 +11,22 @@ Error strings in the Tracker Tracker interface, with causes and fixes.
 
 ## Understanding Tracker Health
 
-The **PulseDot** next to each tracker name indicates polling status:
+The **status dot** next to each tracker name indicates polling status:
 
-| State      | Color | Meaning                                                                            |
-| ---------- | ----- | ---------------------------------------------------------------------------------- |
-| `healthy`  | Cyan  | Ratio ≥ 2.0 — polling normally                                                     |
-| `warning`  | Amber | Ratio between 1.0 and 2.0, or ratio is fine but zero active seeds                  |
-| `critical` | Red   | Ratio < 1.0, or the tracker has warned your account                                |
-| `error`    | Red   | The last poll failed, but polling has not paused yet                               |
-| `paused`   | Red   | Polling has been automatically suspended after repeated failures                   |
-| `offline`  | Gray  | No snapshot data exists yet (tracker was just added, or all snapshots were pruned) |
+| State | Color | Dot | Meaning |
+| --- | --- | --- | --- |
+| `healthy` | Cyan | Glows | Ratio at least twice the tracker's required ratio, or an infinite ratio (uploads with nothing downloaded), polling normally |
+| `warning` | Amber | Glows | Ratio at or above the required ratio, but below twice it |
+| `no-seeds` | Red | Glows | Zero active seeds on a tracker that would otherwise be `healthy` or `warning`, so nothing is uploading. Trackers that don't report a seeding count never show it |
+| `critical` | Red | Glows | Ratio below the required ratio, or the tracker has warned your account, whatever the ratio |
+| `error` | Light gray | Still, dimmed | The last poll failed, but polling has not paused yet |
+| `paused` | Red | Still, dimmed | Polling has been automatically suspended after 4 failed polls in a row |
+| `paused-user` | Amber | Still, dimmed | You paused automated polling for this tracker |
+| `offline` | Dark gray | Still, dimmed | No snapshot data exists yet (tracker was just added, or all snapshots were pruned), or the latest snapshot has no usable ratio |
+
+The required ratio is the one the tracker reports for your account, or the minimum in the built-in tracker registry when it reports none. With no requirement on record, the bands assume a requirement of 1.0, so `healthy` starts at 2.0, `warning` at 1.0, and anything lower is `critical`. A requirement of 0 means the tracker asks for no ratio, so every ratio counts as `healthy`, though `no-seeds` and a tracker warning still apply.
+
+When a tracker matches more than one row, `paused-user` wins first, then `paused`, `error` and `offline`, and only then the ratio states. Among those, `critical` outranks `no-seeds`, which outranks `healthy` and `warning`. So a tracker with a 1.4 ratio against a 1.0 requirement and nothing seeding shows `no-seeds`, because the ratio band alone would not tell you that you need to start seeding. Against a 2.0 requirement the same tracker shows `critical`.
 
 ---
 
@@ -28,20 +34,20 @@ The **PulseDot** next to each tracker name indicates polling status:
 
 Stats only change when Tracker Tracker captures a new snapshot. If your ratio, upload, or seeding count looks stale, work through this checklist.
 
-### Step 1 — Check the poll interval
+### Step 1. Check the poll interval
 
-Go to **Settings → General** and check **Tracker Poll Interval** (15–1440 minutes).
+Go to **Settings → General** and check **Tracker Poll Interval** (15 to 1440 minutes).
 
 If it's 240, stats update every 4 hours. That's normal.
 
 !!! info "Fastest update rate"
     15 minutes is the fastest. Stats won't update more often, even with page reloads.
 
-### Step 2 — Check if polling is running
+### Step 2. Check if polling is running
 
-Look at the PulseDot next to the tracker name. If it's `paused` or `error`, fix that first before worrying about stale stats. See [Automatic Poll Pausing](#automatic-poll-pausing) below for guidance.
+Look at the status dot next to the tracker name. If it's `paused` or `error`, fix that first before worrying about stale stats. See [Automatic Poll Pausing](#automatic-poll-pausing) below for guidance.
 
-### Step 3 — Trigger an immediate poll
+### Step 3. Trigger an immediate poll
 
 Don't wait for the next scheduled poll.
 
@@ -51,7 +57,7 @@ Don't wait for the next scheduled poll.
 
 If Poll Now returns an error, the Poll Error Banner will show the reason.
 
-### Step 4 — Check the chart time range
+### Step 4. Check the chart time range
 
 Charts show data over your selected range. A narrow range hides changes.
 
@@ -59,11 +65,11 @@ Charts show data over your selected range. A narrow range hides changes.
 - Try a broader range (30 or 90 days) to see historical data.
 - If only today is selected, you'll only see today's snapshots.
 
-### Step 5 — Confirm snapshots are recording
+### Step 5. Confirm snapshots are recording
 
 If Poll Now works but charts don't move, hard-refresh first (`Cmd+Shift+R` on Mac, `Ctrl+Shift+R` on Windows/Linux).
 
-Then check the **Last Polled** timestamp on the tracker detail page — it should match your most recent poll.
+Then check the **Last Polled** timestamp on the tracker detail page. It should match your most recent poll.
 
 If Last Polled updated but the chart didn't, the API returned the same values. That's normal.
 
@@ -73,11 +79,11 @@ If Last Polled updated but the chart didn't, the API returned the same values. T
 
 After **4 consecutive failed polls**, the tracker automatically pauses to prevent hammering a broken tracker. When this happens:
 
-- The PulseDot switches to `paused`
+- The status dot switches to `paused`
 - The **Poll Error Banner** appears at the top of the tracker detail page with:
   - Red "Polling Paused" heading
   - Pause timestamp
-  - Last error (e.g., `Authentication failed`, `Host not found`)
+  - Last error (such as `Authentication failed` or `Host not found`)
   - **Resume Polling** button
 
 !!! warning "Verify the cause before resuming"
@@ -126,10 +132,11 @@ These appear in the **Poll Error Banner** on the tracker detail page.
 
 !!! success "Solution"
 
-    1. Check the base URL for typos.
-    2. Test: `nslookup <tracker-hostname>` from your Docker host.
-    3. If using VPN or custom DNS, add `dns:` to `docker-compose.yml` if needed.
-    4. Update the base URL if the domain changed.
+    1. Test: `nslookup <tracker-hostname>` from your Docker host.
+    2. If using VPN or custom DNS, add `dns:` to `docker-compose.yml` if needed.
+    3. If the tracker moved to a new domain, update Tracker Tracker. The address comes from
+       the built-in tracker registry, so a domain change ships as a release. If no release
+       carries it yet, open an issue naming the tracker.
 
 ---
 
@@ -151,9 +158,9 @@ These appear in the **Poll Error Banner** on the tracker detail page.
 
 !!! success "Solution"
 
-    1. Check the base URL port if the tracker uses a non-standard one.
-    2. Verify the scheme (`https://` vs `http://`).
-    3. Confirm the tracker loads in a browser.
+    1. Confirm the tracker loads in a browser at the address shown on its detail page.
+    2. If it only loads on a different port or scheme, the registry entry is out of date:
+       open an issue naming the tracker.
 
 ---
 
@@ -186,7 +193,7 @@ These appear in the **Poll Error Banner** on the tracker detail page.
 
 !!! success "Solution"
 
-    1. Wait for the ban to expire — typically minutes to hours.
+    1. Wait for the ban to expire, typically minutes to hours.
     2. Increase **Poll Interval** in **Settings → General** to 60 minutes (or higher for sensitive trackers).
     3. Resume polling after the ban clears.
 
@@ -194,13 +201,72 @@ These appear in the **Poll Error Banner** on the tracker detail page.
 
 ### `Proxy connection failed`
 
-**Cause:** **Use Proxy** is enabled and the proxy is unreachable or erroring. We don't bypass required proxies.
+**Cause:** The proxy is on, the tracker has **Use Proxy** on, and the proxy is unreachable or erroring. While the proxy is on, Tracker Tracker never sends that tracker's requests directly.
 
 !!! success "Solution"
 
-    1. Check **Settings → Proxy** — verify host, port, type, username, password.
+    1. Check **Settings → General → Proxy** and verify host, port, type, username, and password.
     2. Confirm the proxy is running and reachable.
-    3. Or disable **Use Proxy** in tracker settings.
+    3. Or turn off **Use Proxy** in tracker settings. Turning the proxy itself off in Settings sends every tracker direct, and each keeps its **Use Proxy** setting for when the proxy is back on.
+
+---
+
+### `Proxy settings can't be used. Check the proxy type, host and port in Settings`
+
+**Cause:** The proxy is on, but its settings can't make a connection: no host, an unknown type, or a host with the port typed into it. Tracker Tracker refuses every proxied request rather than sending it directly.
+
+!!! success "Solution"
+
+    1. Open **Settings → General → Proxy**.
+    2. Put the port in the **Port** field, and wrap an IPv6 address in brackets (`[2001:db8::1]`).
+    3. Save, then click **Poll Now**. If the tracker paused after repeated failures, click **Resume Polling** first.
+
+---
+
+### `Cloudflare challenge blocked the request`
+
+**Cause:** Cloudflare answered with a challenge page in place of the tracker's page, and wants a browser check first.
+
+!!! success "Solution"
+
+    1. Open the tracker in the browser you copied the cookies from and pass the check.
+    2. Copy the cookies again, `cf_clearance` included where the tracker sets it, and paste them into the tracker's settings from that same browser, since Tracker Tracker records the User-Agent of the browser you save from.
+    3. TorrentLeech has no cookies to refresh. Wait a while, and raise the poll interval if the challenge keeps coming back.
+    4. If the tracker paused after repeated failures, click **Resume Polling**, then **Poll Now**.
+
+---
+
+### `Tracker redirected to another site`
+
+**Cause:** The tracker answered with a redirect to a different site. Tracker Tracker does not follow it, because that would send your session cookies to another host.
+
+!!! success "Solution"
+
+    1. Open the tracker in a browser and check whether it has moved to a new address.
+    2. If it has, open an issue with the new address so the tracker's entry can be updated.
+
+---
+
+### `Tracker redirected too many times`
+
+**Cause:** The tracker kept redirecting between its own pages without answering with one.
+
+!!! success "Solution"
+
+    1. Open the tracker in a browser and check that its pages load.
+    2. If they do, check `docker compose logs tracker-tracker-app` for the `Poll failed for tracker` line and open an issue with it.
+
+---
+
+### `Tracker redirected the request`
+
+**Cause:** The tracker's API answered with a redirect instead of your stats. Tracker Tracker never follows a redirect on an API request, because it could carry your API key or session cookie to another host.
+
+!!! success "Solution"
+
+    1. Check that your API key or session cookie still works on the tracker. Some trackers answer a request without valid credentials by redirecting it to their login page; if yours were revoked or expired, paste new ones into the tracker's settings.
+    2. Open the tracker in a browser and check whether it has moved to a new address. If it has, open an issue with the new address so the tracker's entry can be updated.
+    3. If neither, check `docker compose logs tracker-tracker-app` for the `Poll failed for tracker` line and open an issue with it.
 
 ---
 
@@ -209,18 +275,30 @@ These appear in the **Poll Error Banner** on the tracker detail page.
 If you see a **Last Error** banner without "Polling Paused", a recent poll failed but not enough to trigger a pause. It clears on the next success.
 
 !!! info "No action if the last poll succeeded"
-    The banner shows the most recent error even if later polls recovered. If the PulseDot is `healthy`, `warning`, or `critical`, polling already recovered.
+    The banner shows the most recent error even if later polls recovered. If the status dot is `healthy`, `warning`, or `critical`, polling already recovered.
+
+---
+
+### `Tracker returned an unexpected response`
+
+**Cause:** The tracker answered, but with something the adapter cannot read, such as a maintenance page, a login page in place of your profile, a changed page layout, or a reply missing a field the stats need.
+
+!!! success "Solution"
+
+    1. Open the tracker in a browser and check that the site is up and that you are still logged in.
+    2. Click the bug icon (**Fetch raw API response**) in the tracker's header to see the response that failed.
+    3. If the site looks normal, the tracker may have changed its pages or API. Check `docker compose logs tracker-tracker-app` for the `Poll failed for tracker` line and open an issue with it.
 
 ---
 
 ### `API returned <status code>`
 
-**Cause:** API returned an unexpected status. E.g., 429 = rate limit, 500/503 = server error.
+**Cause:** API returned an unexpected status. For example, 429 = rate limit, 500/503 = server error.
 
 !!! success "Solution"
 
     - **429:** Increase poll interval and wait.
-    - **500 / 503:** Tracker having issues — wait and retry.
+    - **500 / 503:** Tracker having issues, so wait and retry.
     - **Other:** Check tracker's status page or forums.
 
 ---
@@ -231,7 +309,7 @@ If you see a **Last Error** banner without "Polling Paused", a recent poll faile
 
 !!! success "Solution"
 
-    Check logs: `docker compose logs app` for a line with `Poll failed for tracker` + raw error.
+    Check logs: `docker compose logs tracker-tracker-app` for a line with `Poll failed for tracker` + raw error.
 
 ---
 
@@ -253,9 +331,9 @@ These appear on individual client cards in **Settings → Download Clients**.
 
 ---
 
-### `Session expired` (qBittorrent — auto-handled)
+### `Session expired` (qBittorrent, auto-handled)
 
-**Cause:** Session expired (HTTP 403). We re-authenticate automatically on next request.
+**Cause:** Session expired (HTTP 403). Tracker Tracker re-authenticates on the next request.
 
 !!! info "No action needed"
     Handled transparently. Persistent errors are more likely wrong credentials.
@@ -299,13 +377,25 @@ These appear on individual client cards in **Settings → Download Clients**.
 
 ---
 
-### HTTP 429 — Too many failed login attempts
+### HTTP 429: Too many failed login attempts
 
-**Cause:** Auto-lockout triggered after too many failed attempts.
+**Cause:** Auto-lockout triggered after too many failed attempts. By default, 5 failed attempts lock the login for 15 minutes.
 
 !!! success "Solution"
 
-    Wait for the lockout to expire (time shown on login page). If you can't wait, connect to the database and clear `lockedUntil` in the `appSettings` table.
+    Set `DISABLE_LOGIN_LOCKOUT=true` to get back in. The in-app lockout setting sits behind the login, so you cannot reach it.
+
+    1. In `docker-compose.yml`, uncomment the `DISABLE_LOGIN_LOCKOUT: "true"` line in the app service's `environment` block.
+    2. Run `docker compose up -d` to recreate the container.
+    3. Log in. A successful login clears the failed attempts and the lockout.
+    4. Comment the line out again and run `docker compose up -d`. While it is set, lockouts are not enforced and the app logs a warning.
+
+    If you would rather leave the compose file alone, wait for the lockout to expire (the login page does not show the time) or clear it in the database:
+
+    ```bash
+    docker exec tracker-tracker-db sh -c \
+      'psql -U "$POSTGRES_USER" tracker_tracker -c "UPDATE app_settings SET failed_login_attempts = 0, locked_until = NULL;"'
+    ```
 
 ---
 
@@ -319,7 +409,7 @@ These appear on individual client cards in **Settings → Download Clients**.
 
 ---
 
-### TOTP — Invalid code
+### TOTP: Invalid code
 
 **Cause:** Code incorrect or expired (valid 30s). Clock drift invalidates codes.
 
@@ -331,7 +421,7 @@ These appear on individual client cards in **Settings → Download Clients**.
 
 ---
 
-### TOTP — Lost authenticator / no backup codes
+### TOTP: Lost authenticator / no backup codes
 
 **Cause:** No access to authenticator app and no backup codes.
 
@@ -373,7 +463,7 @@ Firefox and some Chromium browsers truncate long header values in their DevTools
 
 ### `baseUrl must use https:// or http://`
 
-**Cause:** URL uses unsupported scheme (e.g. `ftp://`) or missing scheme.
+**Cause:** URL uses unsupported scheme (such as `ftp://`) or missing scheme.
 
 !!! success "Solution"
 
@@ -383,7 +473,7 @@ Firefox and some Chromium browsers truncate long header values in their DevTools
 
 ### `baseUrl must not target localhost or a private network address`
 
-**Cause:** URL resolves to a private IP or localhost. We block these for security.
+**Cause:** URL resolves to a private IP or localhost. Tracker Tracker blocks these for security.
 
 !!! info "By design"
 

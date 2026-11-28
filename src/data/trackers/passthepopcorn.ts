@@ -8,8 +8,7 @@ export const passthepopcorn: TrackerRegistryEntry = {
   name: "PassThePopcorn",
   abbreviation: "PTP",
   url: "https://passthepopcorn.me",
-  description:
-    "The premier movie tracker. Huge selection of both popular and niche content with an active community that should satisfy any movie fan.",
+  description: "Movie tracker with a large selection of popular and niche content.",
 
   // ── Platform & API ──────────────────────────────────────────────────
   platform: "gazelle",
@@ -23,11 +22,11 @@ export const passthepopcorn: TrackerRegistryEntry = {
 
   // ── Visual ──────────────────────────────────────────────────────────
   color: "#f1c40f",
-  logo: "",
+  logo: "/tracker-logos/passthepopcorn_logo.png",
 
   // ── External Links ──────────────────────────────────────────────────
   trackerHubSlug: "pass-the-popcorn",
-  statusPageUrl: "https://ptp.trackerstatus.info/",
+  statusPageUrl: "",
 
   // ── Community ───────────────────────────────────────────────────────
   userClasses: [],

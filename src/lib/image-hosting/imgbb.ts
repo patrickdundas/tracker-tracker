@@ -1,6 +1,7 @@
 // src/lib/image-hosting/imgbb.ts
 
 import { IMAGE_EXPIRATION_MAX, IMAGE_EXPIRATION_MIN } from "@/lib/limits"
+import { assertOutboundAllowed } from "@/lib/network"
 import { safeImageUrl, validateImageUrl } from "@/lib/validators"
 import type { ImageHostAdapter, UploadOptions, UploadResult } from "./types"
 
@@ -43,9 +44,13 @@ export const imgbbAdapter: ImageHostAdapter = {
       form.set("expiration", String(clamped))
     }
 
+    assertOutboundAllowed()
     const response = await fetch(UPLOAD_URL, {
       method: "POST",
       body: form,
+      // A 307 or 308 replays the form, key included, at whatever host its
+      // Location names. Manual mode makes any redirect the non-ok throw below.
+      redirect: "manual",
       signal: AbortSignal.timeout(30_000),
     })
 

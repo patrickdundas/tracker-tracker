@@ -192,6 +192,11 @@ describe("checkHnrSustained", () => {
     expect(checkHnrSustained([1, 1, 1, null], 3)).toBe(false)
   })
 
+  it("skips null samples as missing polls rather than treating them as resets", () => {
+    expect(checkHnrSustained([1, 1, null, 1, 0], 3)).toBe(true)
+    expect(checkHnrSustained([1, 1, 1, 1, 1, 1, null, 0])).toBe(true)
+  })
+
   it("defaults to a 6-poll run", () => {
     expect(checkHnrSustained([1, 1, 1, 1, 1, 1, 0])).toBe(true)
     expect(checkHnrSustained([1, 1, 1, 1, 1, 0, 0])).toBe(false)

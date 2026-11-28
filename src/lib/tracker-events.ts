@@ -97,12 +97,12 @@ export function checkHnrSustained(
     : HNR_SUSTAINED_POLLS_DEFAULT
   const n = Math.min(HNR_SUSTAINED_POLLS_MAX, Math.max(1, requested))
 
+  // A null is a poll that read no count, not a reset, so it is skipped.
+  const known = history.filter((v): v is number => typeof v === "number")
   // The run's n samples plus the one before it, to prove an increase happened.
-  if (history.length < n + 1) return false
+  if (known.length < n + 1) return false
 
-  const window = history.slice(0, n + 1)
-  if (window.some((v) => v === null || v === undefined)) return false
-  const values = window as number[]
+  const values = known.slice(0, n + 1)
 
   const raised = values[n - 1] // oldest sample of the candidate run
   const baseline = values[n]
